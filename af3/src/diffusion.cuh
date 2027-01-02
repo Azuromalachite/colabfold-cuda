@@ -27,6 +27,12 @@
 #include "diffbg80.cuh"
 #include "diffbg80_v4.cuh"
 #include "difflse16.h"
+#include "spec_picard.cuh"
+#if LF_SPEC_PICARD_DIFF
+inline LF_TLS bool         SPEC_MULTI_STEP = false;
+inline LF_TLS const float* SPEC_NOISE_VEC  = nullptr;
+inline LF_TLS const float* SPEC_SN_PROJ    = nullptr;
+#endif
 #if defined(LF_AF3_MAIN_TU)
 #include "diffcluster80.h"
 #include "diff_qkv_mc_i8.h"
@@ -7582,7 +7588,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   bool useDiff16UpW8 = false, useDiff16HybQkW8 = false, useDiff16HybQk = false;
   if constexpr (std::is_same_v<T, half>) {
     const bool diff16Base = !tok && !shardedQ && !useDiffI8 && !fp8Denoiser() && !diffE8Lt() &&
-                            !diffBlk16Active() && C == 768 && Wd == 768 && krows >= 512;
+                            !diffBlk16Active() && C == 768 && Wd == 768 && krows >= 512
+#if LF_SPEC_PICARD_DIFF
+                            && !SPEC_MULTI_STEP
+#endif
+                            ;
     const bool diffI8HybModel = (anyUp || DIFF_I8_HYB_QK) && !(LF_DIFF_I8_HAD256 && ((C & 255) == 0));
     const bool hybQkBase = !tok && !shardedQ && useDiffI8 && LF_DIFF_I8_V2 && diffI8HybModel &&
                            !fp8Denoiser() && !diffE8Lt() && !diffBlk16Active() && C == 768 && Wd == 768 && krows >= 512;
@@ -8037,8 +8047,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
 #endif
+        const int adaPeriod =
+#if LF_SPEC_PICARD_DIFF
+            (SPEC_MULTI_STEP && preG) ? krows :
+#endif
+            n;
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false, qkvHad,
+                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, adaPeriod, false, qkvHad,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
 #if LF_RF3_ADAMX2_SM12 && LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 5) == 5 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -8101,7 +8116,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_QKV_HAD256_SM89
                          qkvHad89 ? at(x, C) :
 #endif
-                         qkv8 || x16 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false, qkvHad);
+                         qkv8 || x16 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C,
+#if LF_SPEC_PICARD_DIFF
+                         (SPEC_MULTI_STEP && preG) ? krows :
+#endif
+                         n, false, qkvHad);
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = ADALN_I8_DONE;
 #if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
@@ -9023,7 +9042,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         zeroOnce(tn8, prows * C);
         ADALN_E8 = adaln8Scale();
         if (useAct16) { ADALN_ACT_BF = actBf; ADALN_ACT_F16 = actF16; }
-        gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
+        gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C,
+#if LF_SPEC_PICARD_DIFF
+                         (SPEC_MULTI_STEP && preG) ? krows :
+#endif
+                         n, false);
         ADALN_E8 = 0.f;
         ADALN_ACT_BF = nullptr; ADALN_ACT_F16 = false;
         e8Sat("denoiser: transition AdaLN (adaln8Scale)", tn8, (size_t)krows * C);
@@ -9173,7 +9196,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             mx8df12::planFfw(p, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) ADALN_MX = {p.x8, p.sfX, p.ovf, false};
       }
 #endif
-      gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
+      gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C,
+#if LF_SPEC_PICARD_DIFF
+                       (SPEC_MULTI_STEP && preG) ? krows :
+#endif
+                       n, false);
       tnI8Ready = ADALN_I8_DONE;
 #if LF_DIFF_I4_RHAD256
       tnI4Ready = ADALN_I4_DONE;
@@ -9552,17 +9579,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   }
   // the last block's transition residual
   if (krows) {
+    const int lastPeriod =
+#if LF_SPEC_PICARD_DIFF
+        (SPEC_MULTI_STEP && preG) ? krows :
+#endif
+        n;
     const T* zLastAtt = gRaw + (size_t)(tc.nblocks - 1) * 2 * C;
     const T* zLast = zLastAtt + C;
     size_t gw = (C & 3) == 0 && (ldr & 3) == 0 && (size_t)krows * C < (1ull << 32) ? ((size_t)krows * C) >> 2 : (size_t)krows * C;
     if (noResidual)
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(att, C), at(zLastAtt, ldr),
-                                                          ldr, krows, C, n, at(proj, C), at(zLast, ldr));
+                                                          ldr, krows, C, lastPeriod, at(proj, C), at(zLast, ldr));
     else if (std::is_same_v<T, half> && DT_DEFER_LAST && !tok && C == 768)
-      DT_LAST_RES = { reinterpret_cast<const half*>(proj), reinterpret_cast<const half*>(zLast), (int)ldr, n, true, useAct16 ? actBf : nullptr, actF16 ? actF16Ovf : nullptr };
+      DT_LAST_RES = { reinterpret_cast<const half*>(proj), reinterpret_cast<const half*>(zLast), (int)ldr, lastPeriod, true, useAct16 ? actBf : nullptr, actF16 ? actF16Ovf : nullptr };
     else
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(proj, C), at(zLast, ldr),
-                                                          ldr, krows, C, n);
+                                                          ldr, krows, C, lastPeriod);
   }
   if (tok) {                    // every rank's rows of the output, for the decoder
     mg::Shared& aS = mg::shared("sh.dt.act", (size_t)n * C * 4);
@@ -10126,12 +10158,21 @@ __device__ inline void scalings(const float* params, float& skip, float& out, fl
 }
 // (over every sample's atoms: `total` atoms, the mask one sample's, `atoms` long)
 __global__ void scalePositionsK(const float* __restrict__ x, const float* __restrict__ mask, float* __restrict__ y,
-                                size_t total, size_t atoms, const float* __restrict__ params)
+                                size_t total, size_t atoms, const float* __restrict__ params
+#if LF_SPEC_PICARD_DIFF
+                                , bool perSample = false
+#endif
+                                )
 #if LF_OWN_DIFF
 {
   size_t a = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (a >= total) return;
+#if LF_SPEC_PICARD_DIFF
+  const float* pp = perSample ? (params + (a / atoms)) : params;
+  float skip, out, in; scalings(pp, skip, out, in);
+#else
   float skip, out, in; scalings(params, skip, out, in);
+#endif
   size_t ma = a < atoms ? a : (total < (1ull << 32) ? (unsigned)a % (unsigned)atoms : a % atoms);
   float m = mask[ma], s0 = x[a * 3] * m * in, s1 = x[a * 3 + 1] * m * in, s2 = x[a * 3 + 2] * m * in;
   y[a * 3] = s0; y[a * 3 + 1] = s1; y[a * 3 + 2] = s2;
@@ -10140,12 +10181,21 @@ __global__ void scalePositionsK(const float* __restrict__ x, const float* __rest
 ;
 #endif
 __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict__ upd, const float* __restrict__ mask,
-                            float* __restrict__ o, size_t total, size_t atoms, const float* __restrict__ params)
+                            float* __restrict__ o, size_t total, size_t atoms, const float* __restrict__ params
+#if LF_SPEC_PICARD_DIFF
+                            , bool perSample = false
+#endif
+                            )
 #if LF_OWN_DIFF
 {
   size_t a = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (a >= total) return;
+#if LF_SPEC_PICARD_DIFF
+  const float* pp = perSample ? (params + (a / atoms)) : params;
+  float skip, out, in; scalings(pp, skip, out, in);
+#else
   float skip, out, in; scalings(params, skip, out, in);
+#endif
   size_t ma = a < atoms ? a : (total < (1ull << 32) ? (unsigned)a % (unsigned)atoms : a % atoms);
   float m = mask[ma];
   size_t i = a * 3;
@@ -10224,6 +10274,10 @@ struct DiffusionFold {
 #endif
 #if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
   preg_anchor::Plan preAnc;
+#endif
+#if LF_SPEC_PICARD_DIFF
+  bool preAncOn = false;
+  int specWinK = 0, specWinGb = 1;   // set by sample() before onLevels, on eligible jobs only
 #endif
 };
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -10718,6 +10772,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                          (raw8Env >= 0 ? raw8Env != 0 : af3OrOb0Pre);
 #if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
     f.preAnc.reset();
+#if LF_SPEC_PICARD_DIFF
+    f.preAncOn = false;
+#endif
     int ancSlots = 0;
     if (winForm && !f.preWinWant && f.low16 == DiffLow16::Off && !noCn && !useRaw8 && !ADA_RAW && !capturingNow() &&
         S >= preg_anchor::kMinS && S <= preg_anchor::kMaxS &&
@@ -10741,6 +10798,25 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // Expand winLevels if smaller than ancSlots; only shrink f.preWin once buildPlan activates
     // so a fallback (active == false) retains the full window size chosen above.
     if (ancSlots > winLevels) winLevels = ancSlots;
+#endif
+#if LF_SPEC_PICARD_DIFF
+    // Try extra space only for a viable batch. Never shrink the ordinary
+    // window on an allocation miss and never displace an anchor plan.
+    if (f.specWinK > winLevels && f.specWinGb > 1 && NS == 1 && !win80 &&
+        LF_PREG_WIN12 && winForm && !f.preWinWant &&
+        (ccOf() == 120 || (LF_PREG_WIN12_SM89 && ccOf() == 89)) &&
+        f.preSnProj && cardBytes() >= (24ull << 30)
+#if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
+        && !ancSlots
+#endif
+        ) {
+      const size_t level = (size_t)n * (ldn + ldr) * 2;
+      const int want = std::min(S, f.specWinK);
+      if (level && (size_t)want <= ((size_t)f.specWinGb << 30) / level &&
+          roomFor(winBytes(want) + othersReserved("diff.preGWin"),
+                  { "pre.gN", "pre.gR", "pre.cn", "pre.condT" }))
+        winLevels = want;
+    }
 #endif
     int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
     bool take = false;
@@ -10866,6 +10942,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
               CK(preg_anchor::buildPlan(STREAM, f.preCn, f.preCondT, S, n, Cc, ldn, ldr, ancSlots, skBuf, f.preAnc));
               if (f.preAnc.active) {
                 f.preWin = ancSlots;
+#if LF_SPEC_PICARD_DIFF
+                f.preAncOn = true;
+#endif
                 fl90::PV_HACC_USED = true;
                 (void)fl90::pvOvfDev();
               }
@@ -10967,7 +11046,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   float* scaled = DN_SCALED_GIVEN;
   if (!scaled) {
     scaled = scratch<float>("dn.scaled", total * 3);
+#if LF_SPEC_PICARD_DIFF
+    scalePositionsK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, atomMask, scaled, total, atoms,
+                                                       SPEC_MULTI_STEP ? SPEC_NOISE_VEC : noiseParams, SPEC_MULTI_STEP);
+#else
     scalePositionsK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, atomMask, scaled, total, atoms, noiseParams);
+#endif
   }
   // (the tokens split: the atom blocks on this rank's subsets and their halo - the encoder's wide enough that the
   // decoder's halo is right after it, the decoder's that this rank's own subsets are)
@@ -11010,10 +11094,18 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   // Form 2 needs the side stream only for noResidual blocks or the SM120 sample split.
   const bool wantSide = (forkOn & 1) || ((forkOn & 2) && (ccOf() == 120 || M.flag("diffusion.transformer.noResidual")));
-  const bool sideOk = sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool sideOk =
+#if LF_SPEC_PICARD_DIFF
+      !SPEC_MULTI_STEP &&
+#endif
+      sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
-  DT_FORK_PLAN = GRAPHS && !STAGES && (forkOn & 2) && DIFF_HALF && !tok && !needTap && sh::DLO < 0;
+  DT_FORK_PLAN =
+#if LF_SPEC_PICARD_DIFF
+      !SPEC_MULTI_STEP &&
+#endif
+      GRAPHS && !STAGES && (forkOn & 2) && DIFF_HALF && !tok && !needTap && sh::DLO < 0;
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
     Side side(sideStream().ev[0], sideStream().ev[1]);
@@ -11022,18 +11114,35 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     DT_PHASE = 0;
     side.join(false);
   }
+#if LF_SPEC_PICARD_DIFF
+  encoderStep("diffusion.encoder", f.enc, scaled, (needTap || SPEC_MULTI_STEP) ? nullptr : snProj); stage("d.encoder");
+#else
   encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
+#endif
   if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
   ATOM_S0 = ATOM_S1 = 0;
   size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
-  float* act = needTap ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
+  float* act = (needTap
+#if LF_SPEC_PICARD_DIFF
+      || SPEC_MULTI_STEP
+#endif
+      ) ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
+#if LF_SPEC_PICARD_DIFF
+  if (SPEC_MULTI_STEP) {
+    spec_picard::copyAddRowwiseK<<<blocks(rp), 256, 0, STREAM>>>(f.enc.tokenAct, SPEC_SN_PROJ, act, rp);
+  } else
+#endif
   if (needTap) {
     dtap("encoder.tokenAct", f.enc.tokenAct, rp);
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
-  const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
+  const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk,
+#if LF_SPEC_PICARD_DIFF
+                                          !SPEC_MULTI_STEP &&
+#endif
+                                          GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
                                           f.preAsked, &f.dtSplitKeep);
   DT_PHASE = 0; DT_FORK = DT_FORK_PLAN = false;
   stage("d.transformer");
@@ -11066,7 +11175,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   if (DEC_RAW_UPD) return upd;
   dtap("decoder.update", upd, total * 3);
   float* out = scratch<float>("dn.out", total * 3);
+#if LF_SPEC_PICARD_DIFF
+  denoiseOutK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, upd, atomMask, out, total, atoms,
+                                                 SPEC_MULTI_STEP ? SPEC_NOISE_VEC : noiseParams, SPEC_MULTI_STEP);
+#else
   denoiseOutK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, upd, atomMask, out, total, atoms, noiseParams);
+#endif
   return out;
 }
 __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restrict__ srcNoise,

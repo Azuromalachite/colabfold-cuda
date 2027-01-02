@@ -1279,9 +1279,426 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     qkGraphs.select(!low && step >= qkFirst && step < qkAfter);
 #endif
   };
+#if LF_SPEC_PICARD_DIFF
+  // onLevels may size the conditioning window now or defer it until
+  // after the first step. Share this decision across both paths.
+  struct SpecWindow {
+    DiffusionFold* df;
+    ~SpecWindow() { if (df) { df->specWinK = 0; df->specWinGb = 1; } }
+  } specWindow{dfOpt};
+  if (dfOpt) { dfOpt->specWinK = 0; dfOpt->specWinGb = 1; }
+  bool specAllowed = ns == 1 && steps >= 3 && !proc().f32 && lfmath::allowApprox() && approxAllowed(2) &&
+                     dfOpt && onLevels && !opt.multistep && opt.motifSlots.empty() && !STAGES && !FRAME_HOOK &&
+                     !splitTokens() && sh::DLO < 0 && mg::WORLD == 1 && !M.has("oracle.stages.stages.decoder.update") &&
+                     !M.has("oracle.stages.stages.encoder.tokenAct") && !M.has("oracle.stages.stages.transformer.out");
+#if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
+  if (specAllowed && lf::force::guided()) specAllowed = false;
+#endif
+  spec_picard::Config spCfg;
+  if (specAllowed) {
+    spCfg = spec_picard::readConfig();
+    const size_t sn = (size_t)dfOpt->n * (size_t)M.meta("diffusion.perTokenChannels");
+    const int last = steps - spCfg.tailExact;
+    const float maxT = std::min(spCfg.maxSigma, (float)gammaMin);
+    int run = 0, longest = 0;
+    for (int i = spCfg.warmSteps; i < last; ++i) {
+      if (tHats[i] >= spCfg.minSigma && tHats[i] <= maxT) {
+        if (run && step16(i + 1) != step16(i)) run = 0;
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+        if (qkEnabled && (i + 1 == qkFirst || i + 1 == qkAfter)) run = 0;
+#endif
+        longest = std::max(longest, ++run);
+      } else run = 0;
+    }
+    specAllowed = spCfg.maxK >= 2 && longest >= spCfg.maxK && sn && (sn & 3u) == 0;
+    if (specAllowed) { dfOpt->specWinK = spCfg.maxK; dfOpt->specWinGb = spCfg.preWinGb; }
+  }
+#endif
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+#if LF_SPEC_PICARD_DIFF
+  if (specAllowed) {
+    if (spCfg.maxK >= 2) {
+      int K = spCfg.maxK;
+      const int fn = dfOpt->n;
+      const int perToken = (int)M.meta("diffusion.perTokenChannels");
+      const size_t nSn = (size_t)fn * (size_t)perToken;
+      const bool nSnAlign = ((nSn & 3) == 0);
+      std::vector<spec_picard::StepInfo> sInfo(steps);
+      for (int s = 1; s <= steps; ++s) {
+        double prevL = levels[s - 1], curL = levels[s], th = tHats[s - 1];
+        double inj = (curL > gammaMin && gamma0 != 0)
+            ? noiseScale * std::sqrt(std::max(0.0, th * th - prevL * prevL)) : 0.0;
+        double cf = opt.exponential ? std::pow(curL / th, stepScale) - 1 : stepScale * (curL - th) / th;
+        sInfo[s - 1] = { (float)inj, (float)cf, (float)th, 0.f };
+      }
+      auto* dStepInfo = scratch<spec_picard::StepInfo>("spec.stepInfo", steps);
+      CK(cudaMemcpyAsync(dStepInfo, sInfo.data(), (size_t)steps * sizeof(spec_picard::StepInfo), cudaMemcpyHostToDevice, STREAM));
+      float* dLastD = scratch<float>("spec.dLast", n3);
+      float* dPrevD = scratch<float>("spec.dPrev", n3);
+      float* dXDraft = scratch<float>("spec.xDraft", (size_t)K * n3);
+      float* dNoisyDraft = scratch<float>("spec.noisyDraft", (size_t)K * n3);
+      // The realignment below overwrites its first operand after the denoiser.
+      float* dSelfInput = realign && spCfg.selftest ? scratch<float>("spec.selfInput", (size_t)K * n3) : nullptr;
+      float* dXEval = scratch<float>("spec.xEval", (size_t)K * n3);
+      float* dMaxErr = scratch<float>("spec.maxErr", K);
+      float* dSumSq = scratch<float>("spec.sumSq", K);
+      float* dSpecLevels = scratch<float>("spec.levels", K);
+      float* dSpecSnProj = scratch<float>("spec.snProj", (size_t)K * nSn);
+      int* dStart1 = scratch<int>("spec.start1", 1); // 1-based startStep
+      int* dStart0 = scratch<int>("spec.start0", 1); // 0-based startStep - 1
+      float* hErrPinned = nullptr;
+      CK(cudaMallocHost(&hErrPinned, (size_t)2 * K * sizeof(float)));
+      cudaGraphExec_t specExecOwned = nullptr;
+      struct SpecResGuard {
+        float** hp;
+        cudaGraphExec_t* ge;
+        DiffusionFold* df;
+        ~SpecResGuard() {
+          if (ge && *ge) { (void)cudaStreamSynchronize(STREAM); (void)cudaGraphExecDestroy(*ge); *ge = nullptr; }
+          if (hp && *hp) { (void)cudaFreeHost(*hp); *hp = nullptr; }
+          if (df) df->preWinAt = -1;
+        }
+      } resGuard{ &hErrPinned, &specExecOwned, dfOpt };
+      float* hMaxErr = hErrPinned;
+      float* hSumSq = hErrPinned + K;
+      float liveAtoms = 0.f;
+      for (size_t i = 0; i < atoms; ++i) if (mask[i] != 0.f) liveAtoms += 1.f;
+      if (liveAtoms < 1.f) liveAtoms = 1.f;
+
+      // Exact sequential warmup steps 1..warmSteps
+      int curStep = 1;
+      bool havePrev = false;
+      const int warmEnd = std::min(steps, std::max(1, spCfg.warmSteps));
+      for (; curStep <= warmEnd; ++curStep) {
+        if (curStep > 1) {
+          spec_picard::picardRotateVecK<<<1, 256, 0, STREAM>>>(dLastD, dMask, dRot, curStep - 1, curStep, atoms, dPrevD);
+          havePrev = true;
+        }
+        centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(curStep - 1) * 12, dSeeds, 1,
+                             (uint32_t)curStep, sInfo[curStep - 1].injected, atoms);
+        selectStep(curStep);
+        const float* d = denoiseFn(dNoisy, tHats[curStep - 1], dLevels + curStep - 1);
+        if (realign) {
+          if (hopperKernels()) rigidAlignPolarK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+          else rigidAlignK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+        }
+        CK(cudaMemcpyAsync(dLastD, d, n3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+        eulerK<<<blocks(n3), 256, 0, STREAM>>>(dX, dNoisy, d, sInfo[curStep - 1].coef, n3);
+        if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
+          std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
+        }
+      }
+
+      K = (dfOpt->preWin > 0) ? std::min(spCfg.maxK, dfOpt->preWin) : spCfg.maxK;
+      const bool canSpec = K >= 2 && dfOpt->usePre && dfOpt->preG && dfOpt->preSnProj && nSnAlign && !dfOpt->preAncOn;
+      if (spCfg.log && !canSpec) {
+        fprintf(stderr, "[spec-picard] SKIP canSpec=0 (usePre=%d preG=%d preSnProj=%d nSnAlign=%d preAncOn=%d preWin=%d K=%d)\n",
+                (int)dfOpt->usePre, (int)dfOpt->preG, (int)(dfOpt->preSnProj != nullptr), (int)nSnAlign, (int)dfOpt->preAncOn, dfOpt->preWin, K);
+      }
+      if (canSpec) {
+        // A larger batch can move shared scratch under both the ordinary and
+        // QK-window graphs. Drop both while preserving the current selection.
+        auto dropSingleGraphs = [&] {
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+          const bool wide = qkGraphs.swapped;
+          qkGraphs.select(!wide);
+          dropStep();
+          qkGraphs.select(wide);
+#endif
+          dropStep();
+        };
+        auto launchBatchBody = [&](int startStep, bool eagerFirst) -> float* {
+          struct SpecGuard {
+            int savedNs = NS;
+            bool savedMulti = SPEC_MULTI_STEP;
+            const float* savedLv = SPEC_NOISE_VEC;
+            const float* savedSn = SPEC_SN_PROJ;
+            bool savedPre = DT_PRE_ON;
+            ~SpecGuard() {
+              NS = savedNs; SPEC_MULTI_STEP = savedMulti;
+              SPEC_NOISE_VEC = savedLv; SPEC_SN_PROJ = savedSn; DT_PRE_ON = savedPre;
+            }
+          } g;
+          (void)eagerFirst;
+          spec_picard::picardDraftK<<<1, 1024, 0, STREAM>>>(
+              dX, dLastD, havePrev ? dPrevD : nullptr, dMask, dRot, dSeeds, dStepInfo,
+              dStart1, K, spCfg.draftMode, spCfg.draftAlpha, atoms, dXDraft, dNoisyDraft);
+          spec_picard::copySpecSliceK<<<blocks(std::max((size_t)K, (size_t)K * (nSn >> 2))), 256, 0, STREAM>>>(
+              dStart0, dLevels, reinterpret_cast<const float4*>(dfOpt->preSnProj),
+              nSn >> 2, K, steps, dSpecLevels, reinterpret_cast<float4*>(dSpecSnProj));
+          if (dfOpt->preWin) {
+            preGFill(*dfOpt, dStart0, 0, K);
+          } else {
+            lfDtOffSetAsync((unsigned long long)(startStep - 1) * (size_t)fn * dfOpt->preLdn,
+                            (unsigned long long)(startStep - 1) * (size_t)fn * dfOpt->preLdr, STREAM);
+          }
+          if (dfOpt->preWin && !capturingNow()) lfDtOffSetAsync(0ull, 0ull, STREAM);
+          NS = K;
+          SPEC_MULTI_STEP = true;
+          SPEC_NOISE_VEC = dSpecLevels;
+          SPEC_SN_PROJ = dSpecSnProj;
+          DT_PRE_ON = true;
+          if (dSelfInput)
+            CK(cudaMemcpyAsync(dSelfInput, dNoisyDraft, (size_t)K * n3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+          float* dOut = denoiseCore(*dfOpt, dNoisyDraft, tHats[startStep - 1]);
+          if (realign) {
+            if (hopperKernels()) rigidAlignPolarK<<<K, 256, 0, STREAM>>>(dNoisyDraft, dOut, dMask, (int)atoms);
+            else rigidAlignK<<<K, 256, 0, STREAM>>>(dNoisyDraft, dOut, dMask, (int)atoms);
+          }
+          spec_picard::picardEvalErrK<<<K, 256, 0, STREAM>>>(
+              dNoisyDraft, dOut, dXDraft, dMask, dStepInfo, dStart1, K, atoms, 1, dXEval, dMaxErr, dSumSq);
+          return dOut;
+        };
+
+        cudaGraphExec_t& specExec = specExecOwned;
+        bool trySpecGraph = GRAPHS && spCfg.useGraph;
+        float* dOutPtr = nullptr;
+        int specExecKey = -1; // bit 0 = step16, bit 1 = qkWindow
+        auto stepModeKey = [&](int step) -> int {
+          const bool low = step16(step);
+          bool qk = false;
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+          qk = qkEnabled && !low && step >= qkFirst && step < qkAfter;
+#endif
+          return (low ? 1 : 0) | (qk ? 2 : 0);
+        };
+        auto retireSpec = [&] {
+          if (specExec) {
+            CK(cudaStreamSynchronize(STREAM));
+            CK(cudaGraphExecDestroy(specExec));
+            specExec = nullptr;
+          }
+          dOutPtr = nullptr;
+          specExecKey = -1;
+          dfOpt->preWinAt = -1;
+        };
+        int iters = 0, totalAcc = 0, maxAccSeen = 0;
+        int hist[17] = {};
+        // Per-sigma-bucket acceptance: >16, 4..16, 1..4, <1
+        int bIters[4] = {}, bAcc[4] = {};
+        double bSumMaxErr[4] = {}, bSumRmsErr[4] = {};
+        int bErrCnt[4] = {};
+        double maxSelfDiff = 0.0;
+        int selfTested = 0;
+
+        auto bucketOf = [](float th) { return th > 16.f ? 0 : (th > 4.f ? 1 : (th > 1.f ? 2 : 3)); };
+
+        const float effMaxSigma = std::min(spCfg.maxSigma, (float)gammaMin);
+        bool specAborted = false;
+        while (curStep <= steps) {
+          const int winKey = stepModeKey(curStep);
+          const bool sameMode = !specAborted && (curStep + K - 1 <= steps) && [&] {
+            for (int k = 1; k < K; ++k) if (stepModeKey(curStep + k) != winKey) return false;
+            return true;
+          }();
+          const int maxAllowedStep = steps - spCfg.tailExact;
+          const bool sigmaOk = tHats[curStep - 1] <= effMaxSigma &&
+                               tHats[std::min(steps - 1, curStep + K - 2)] >= spCfg.minSigma;
+          if (specAborted || curStep + K - 1 > maxAllowedStep || !sameMode || !sigmaOk) {
+            // If a batched NS=K pass already ran, it may have grown/moved scratch buffers
+            // (invalidating any NS=1 dfOpt->graph) and overwritten DT_PRE_GN/GR without updating preWinAt!
+            // Also retire specExec so a precision/QK switch never replays an old graph or stale dOutPtr.
+            if (dOutPtr || specExec) {
+              if (spCfg.log)
+                fprintf(stderr, "[spec-picard] graph RETIRED (detour step=%d key=%d->%d)\n", curStep, specExecKey, winKey);
+              retireSpec();
+              dropSingleGraphs();
+            }
+            // Single exact step
+            spec_picard::picardRotateVecK<<<1, 256, 0, STREAM>>>(dLastD, dMask, dRot, curStep - 1, curStep, atoms, dPrevD);
+            havePrev = true;
+            centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(curStep - 1) * 12, dSeeds, 1,
+                                 (uint32_t)curStep, sInfo[curStep - 1].injected, atoms);
+            selectStep(curStep);
+            const float* d = denoiseFn(dNoisy, tHats[curStep - 1], dLevels + curStep - 1);
+            if (realign) {
+              if (hopperKernels()) rigidAlignPolarK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+              else rigidAlignK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+            }
+            CK(cudaMemcpyAsync(dLastD, d, n3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+            eulerK<<<blocks(n3), 256, 0, STREAM>>>(dX, dNoisy, d, sInfo[curStep - 1].coef, n3);
+            ++curStep;
+            continue;
+          }
+
+          if ((dOutPtr || specExec) && specExecKey != winKey) {
+            if (spCfg.log)
+              fprintf(stderr, "[spec-picard] graph RETIRED (switch step=%d key=%d->%d)\n", curStep, specExecKey, winKey);
+            retireSpec();
+          }
+          selectStep(curStep);
+          const int s1 = curStep, s0 = curStep - 1;
+          CK(cudaMemcpyAsync(dStart1, &s1, sizeof(int), cudaMemcpyHostToDevice, STREAM));
+          CK(cudaMemcpyAsync(dStart0, &s0, sizeof(int), cudaMemcpyHostToDevice, STREAM));
+
+          if (!dOutPtr) {
+            // Drop any NS=1 graph before NS=K grows scratch, then warm up NS=K eagerly for winKey.
+            dropSingleGraphs();
+            dOutPtr = launchBatchBody(curStep, true);
+            specExecKey = winKey;
+            if (spCfg.log)
+              fprintf(stderr, "[spec-picard] warmup step=%d key=%d\n", curStep, winKey);
+          } else if (trySpecGraph && dfOpt->preWin && !specExec) {
+            // Capture the entire K-step draft+preG+denoiser+evalErr pass into ONE graph for winKey!
+            // Sync before capture and keep lfDtOffSetAsync outside (it is fixed {0,0}!).
+            CK(cudaStreamSynchronize(STREAM));
+            lfDtOffSetAsync(0ull, 0ull, STREAM);
+            CK(cudaStreamSynchronize(STREAM));
+            pdlClearPack();
+            cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { (void)launchBatchBody(curStep, false); });
+            if (!lfInstantiateGraphOrRefuse(&specExec, g, STREAM, mg::WORLD == 1)) {
+              specExec = nullptr;
+              trySpecGraph = false;
+              dOutPtr = launchBatchBody(curStep, false);
+              specExecKey = winKey;
+              if (spCfg.log) fprintf(stderr, "[spec-picard] graph REFUSED key=%d\n", winKey);
+            } else {
+              specExecKey = winKey;
+              if (spCfg.log) fprintf(stderr, "[spec-picard] graph CAPTURED key=%d step=%d\n", winKey, curStep);
+              CK(cudaGraphLaunch(specExec, STREAM));
+            }
+          } else if (specExec && specExecKey == winKey) {
+            CK(cudaGraphLaunch(specExec, STREAM));
+          } else {
+            dOutPtr = launchBatchBody(curStep, false);
+            specExecKey = winKey;
+          }
+
+          // Optional exactness self-test: compare batched K-step dOut[0..K-1] against K sequential denoiseCore calls on dNoisyDraft[0..K-1]!
+          if (spCfg.selftest && selfTested == 0 && curStep >= 20) {
+            dfOpt->preWinAt = -1;
+            std::vector<float> hBat((size_t)K * n3), hNoisy((size_t)K * n3);
+            CK(cudaMemcpyAsync(hBat.data(), dOutPtr, (size_t)K * n3 * 4, cudaMemcpyDeviceToHost, STREAM));
+            CK(cudaMemcpyAsync(hNoisy.data(), dSelfInput ? dSelfInput : dNoisyDraft,
+                               (size_t)K * n3 * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+            CK(cudaStreamSynchronize(STREAM));
+            retireSpec();
+            double worstK[4] = {}, rmsK[4] = {};
+            int worstAtom[4] = {};
+            for (int k = 0; k < K; ++k) {
+              float* dN1 = scratch<float>("spec.stNoisy", n3);
+              CK(cudaMemcpyAsync(dN1, hNoisy.data() + (size_t)k * n3, n3 * 4, cudaMemcpyHostToDevice, STREAM));
+              const float* dSeq = denoiseFn(dN1, tHats[curStep + k - 1], dLevels + curStep + k - 1);
+              std::vector<float> hSeq(n3);
+              CK(cudaMemcpyAsync(hSeq.data(), dSeq, n3 * 4, cudaMemcpyDeviceToHost, STREAM));
+              CK(cudaStreamSynchronize(STREAM));
+              double mx = 0.0, ssq = 0.0; int cnt = 0, wa = -1;
+              for (size_t i = 0; i < atoms; ++i) {
+                if (mask[i] == 0.f) continue;
+                double d2 = 0.0;
+                for (int d = 0; d < 3; ++d) {
+                  double diff = std::fabs((double)hBat[(size_t)k * n3 + i * 3 + d] - (double)hSeq[i * 3 + d]);
+                  d2 += diff * diff;
+                  if (diff > mx) { mx = diff; wa = (int)i; }
+                }
+                ssq += d2; cnt++;
+              }
+              if (k < 4) { worstK[k] = mx; rmsK[k] = cnt ? std::sqrt(ssq / cnt) : 0.0; worstAtom[k] = wa; }
+              if (mx > maxSelfDiff) maxSelfDiff = mx;
+            }
+            fprintf(stderr, "[spec-picard SELFTEST] step=%d K=%d max=(%.3e@%d, %.3e@%d, %.3e@%d, %.3e@%d) rms=(%.3e, %.3e, %.3e, %.3e) (A)\n",
+                    curStep, K,
+                    worstK[0], worstAtom[0], K > 1 ? worstK[1] : 0.0, K > 1 ? worstAtom[1] : -1,
+                    K > 2 ? worstK[2] : 0.0, K > 2 ? worstAtom[2] : -1, K > 3 ? worstK[3] : 0.0, K > 3 ? worstAtom[3] : -1,
+                    rmsK[0], K > 1 ? rmsK[1] : 0.0, K > 2 ? rmsK[2] : 0.0, K > 3 ? rmsK[3] : 0.0);
+            selfTested = 1;
+            dropSingleGraphs();
+            // Re-run batch to get fresh dOutPtr cleanly.
+            CK(cudaMemcpyAsync(dStart1, &s1, sizeof(int), cudaMemcpyHostToDevice, STREAM));
+            CK(cudaMemcpyAsync(dStart0, &s0, sizeof(int), cudaMemcpyHostToDevice, STREAM));
+            dOutPtr = launchBatchBody(curStep, true);
+            specExecKey = winKey;
+          }
+
+          CK(cudaMemcpyAsync(hMaxErr, dMaxErr, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaMemcpyAsync(hSumSq, dSumSq, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaStreamSynchronize(STREAM));
+
+          int acc = 1;
+          for (int k = 1; k < K; ++k) {
+            if (!std::isfinite(hMaxErr[k]) || !std::isfinite(hSumSq[k])) break;
+            const float rms = std::sqrt(hSumSq[k] / liveAtoms);
+            const float metric = (spCfg.tolMode == 1) ? rms : hMaxErr[k];
+            const int bk = bucketOf(tHats[curStep + k - 1]);
+            if (k == 1) { bSumMaxErr[bk] += hMaxErr[k]; bSumRmsErr[bk] += rms; bErrCnt[bk]++; }
+            if (metric <= spCfg.tol) acc = k + 1;
+            else break;
+          }
+          const int bk0 = bucketOf(tHats[curStep - 1]);
+          bIters[bk0]++; bAcc[bk0] += acc;
+          iters++; totalAcc += acc; maxAccSeen = std::max(maxAccSeen, acc);
+          hist[std::min(acc, 16)]++;
+
+          // Advance using freshly evaluated outputs of ALL accepted slots [0..acc-1]!
+          if (spCfg.integrate && realign) {
+            // Boltz-2 aligns the noisy state onto each estimate before Euler.
+            // The draft was aligned for acceptance only. The new rollout has
+            // its own states, so apply the fit again for every accepted step.
+            for (int k = 0; k < acc; ++k) {
+              const int step = curStep + k;
+              const float* d = dOutPtr + (size_t)k * n3;
+              centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * 12,
+                                   dSeeds, 1, (uint32_t)step, sInfo[step - 1].injected, atoms);
+              if (hopperKernels()) rigidAlignPolarK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+              else rigidAlignK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+              eulerK<<<blocks(n3), 256, 0, STREAM>>>(dX, dNoisy, d, sInfo[step - 1].coef, n3);
+            }
+          } else if (spCfg.integrate) {
+            spec_picard::picardIntegrateK<<<1, 1024, 0, STREAM>>>(
+                dX, dOutPtr, dMask, dRot, dSeeds, dStepInfo, curStep, acc, atoms);
+          } else {
+            CK(cudaMemcpyAsync(dX, dXEval + (size_t)(acc - 1) * n3, n3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+          }
+          if (acc >= 2) {
+            spec_picard::picardRotateVecK<<<1, 256, 0, STREAM>>>(
+                dOutPtr + (size_t)(acc - 2) * n3, dMask, dRot, curStep + acc - 2, curStep + acc - 1, atoms, dPrevD);
+          } else {
+            spec_picard::picardRotateVecK<<<1, 256, 0, STREAM>>>(
+                dLastD, dMask, dRot, curStep - 1, curStep, atoms, dPrevD);
+          }
+          havePrev = true;
+          CK(cudaMemcpyAsync(dLastD, dOutPtr + (size_t)(acc - 1) * n3, n3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+          curStep += acc;
+          if (iters >= 4 && totalAcc < iters * 2) specAborted = true;
+        }
+        retireSpec();
+        CK(cudaFreeHost(hErrPinned)); hErrPinned = nullptr;
+        if (spCfg.log) {
+          fprintf(stderr,
+                  "[spec-picard] n=%d K=%d tol=%.4f(%s) minS=%.3f maxS=%.2f draft=%d(a=%.2f) graph=%d iters=%d acc_steps=%d mean_acc=%.3f hist=[1:%d,2:%d,4:%d,6:%d,8:%d,12:%d,16:%d]\n",
+                  fn, K, spCfg.tol, spCfg.tolMode ? "rms" : "max", spCfg.minSigma, spCfg.maxSigma, spCfg.draftMode, spCfg.draftAlpha, (int)spCfg.useGraph,
+                  iters, totalAcc, iters ? (double)totalAcc / iters : 0.0, hist[1], hist[2], hist[4], hist[6], hist[8], hist[12], hist[16]);
+          const char* bNames[4] = { ">16A", "4-16A", "1-4A", "<1A" };
+          for (int b = 0; b < 4; ++b) {
+            if (bIters[b] || bErrCnt[b]) {
+              fprintf(stderr, "  bucket %-5s: iters=%3d mean_acc=%.3f | k1_mean_max=%.4fA k1_mean_rms=%.4fA (n=%d)\n",
+                      bNames[b], bIters[b], bIters[b] ? (double)bAcc[b] / bIters[b] : 0.0,
+                      bErrCnt[b] ? bSumMaxErr[b] / bErrCnt[b] : 0.0,
+                      bErrCnt[b] ? bSumRmsErr[b] / bErrCnt[b] : 0.0, bErrCnt[b]);
+            }
+          }
+        }
+        return download(dX, n3);
+      }
+      CK(cudaFreeHost(hErrPinned)); hErrPinned = nullptr;
+      // Fall through if !canSpec: finish remaining steps sequentially!
+      for (; curStep <= steps; ++curStep) {
+        centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(curStep - 1) * 12, dSeeds, 1,
+                             (uint32_t)curStep, sInfo[curStep - 1].injected, atoms);
+        selectStep(curStep);
+        const float* d = denoiseFn(dNoisy, tHats[curStep - 1], dLevels + curStep - 1);
+        if (realign) {
+          if (hopperKernels()) rigidAlignPolarK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+          else rigidAlignK<<<1, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+        }
+        eulerK<<<blocks(n3), 256, 0, STREAM>>>(dX, dNoisy, d, sInfo[curStep - 1].coef, n3);
+      }
+      return download(dX, n3);
+    }
+  }
+#endif
 #if CUDART_VERSION >= 12040
   if (loopPath) {
     std::vector<StepScalar> stepTab(steps);
