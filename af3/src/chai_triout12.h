@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #ifndef LF_CHAI_DUAL_TRI_SM12
-#define LF_CHAI_DUAL_TRI_SM12 0
+#define LF_CHAI_DUAL_TRI_SM12 1
 #endif
 #if LF_CHAI_DUAL_TRI_SM12 != 0 && LF_CHAI_DUAL_TRI_SM12 != 1
 #error "LF_CHAI_DUAL_TRI_SM12 must be 0 or 1"
