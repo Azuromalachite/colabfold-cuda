@@ -3816,7 +3816,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
 #if LF_TRI_LIVE_PROD_SM86
-            const int tri8K = (ccOf() == 86) ? ((products + 7) & ~7) : ((products + 31) & ~31);
+            const int tri8K = (ccOf() == 86 && tri8::hasLiveParity86<P16, __nv_bfloat16, CC>((size_t)np * np))
+                                ? ((products + 7) & ~7) : ((products + 31) & ~31);
 #else
             const int tri8K = (products + 31) & ~31;
 #endif
@@ -3854,7 +3855,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
 #if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
-              const int tri8K256 = liveProd80 ? ((LF_TRI_LIVE_PROD_SM86 && ccOf() == 86) ? ((products + 7) & ~7) : ((products + 31) & ~31)) : K;
+              int tri8K256 = liveProd80 ? ((products + 31) & ~31) : K;
+#if LF_TRI_LIVE_PROD_SM86
+              if (liveProd80 && ccOf() == 86 && tri8::hasLiveParity86<P16, __nv_bfloat16, 256>((size_t)np * np))
+                tri8K256 = (products + 7) & ~7;
+#endif
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, tri8K256);
 #else
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
