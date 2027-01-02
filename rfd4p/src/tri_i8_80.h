@@ -20,6 +20,16 @@
 #error "LF_RFD4P_TRIIN8_SM89 must be 0 or 1"
 #endif
 
+#ifndef LF_RFD4P_CONTR_FP8_SM89
+#define LF_RFD4P_CONTR_FP8_SM89 0
+#endif
+#if LF_RFD4P_CONTR_FP8_SM89 < 0 || LF_RFD4P_CONTR_FP8_SM89 > 2
+#error "LF_RFD4P_CONTR_FP8_SM89 must be 0, 1, or 2"
+#endif
+#if LF_RFD4P_CONTR_FP8_SM89 && !LF_RFD4P_TRIIN8_SM89
+#error "LF_RFD4P_CONTR_FP8_SM89 requires LF_RFD4P_TRIIN8_SM89=1"
+#endif
+
 #define LF_RFD4P_I8_TRI_ANY (LF_RFD4P_I8_TRI80 || LF_RFD4P_TRIIN8_SM89)
 
 namespace rfd4p {
@@ -67,8 +77,12 @@ struct TriInRunParams {
   size_t         pp;       // number of places (pairs or gnp*gnp)
   size_t         cs;       // plane stride (multiple of 8, >= pp)
   unsigned       gn;       // 0 if unpadded, else n
-  unsigned       gnp;      // 0 if unpadded, else n + 1
+  unsigned       gnp;      // 0 if unpadded, else padded grid dim (>= n)
   int            nGroups;  // 0 => auto (1, 2, or 4 for >=91% wave fill on A100/A30)
+  uint8_t*       a8;       // optional e4m3 output [256][cs] (used when launchTriInF8 is called)
+  uint8_t*       b8;       // optional e4m3 output [256][cs]
+  float          abScale;  // global e4m3 scale for a8/b8
+  int            transposeAB;  // 0 => outgoing (linear), 1 => incoming (transpose a8/b8, keep t2 original)
 };
 
 #ifndef __CUDACC_RTC__
@@ -80,6 +94,10 @@ static_assert(std::is_standard_layout_v<TriInRunParams> && std::is_trivially_cop
 bool triInKernelReady();
 void packTriInWeights(const TriInPackParams& p, cudaStream_t stream);
 bool launchTriIn(const TriInRunParams& p, cudaStream_t stream);
+#if LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89
+bool triInF8KernelReady();
+bool launchTriInF8(const TriInRunParams& p, cudaStream_t stream);
+#endif
 #endif
 
 }  // namespace tri_i8_80
