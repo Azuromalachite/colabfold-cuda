@@ -91,6 +91,32 @@ class TestCheckDdeproj89Validation(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             mod.check_tail(no_gemm, parent=True)
 
+    def test_output_mismatch_reports_dispatch_before_trace_cleanup(self):
+        mod = _load_mod()
+
+        def fold(exe, bundle, inputs, dest, flags, trace):
+            dest.mkdir()
+            rows = ['# header', 'kernel\tgrid_x']
+            if dest.name == 'candidate':
+                rows.extend(f'ddeproj89::project<(ddeproj89::Kind){kind}>\t{grid}'
+                            for kind, grid in launches)
+            (dest / 'trace.tsv').write_text('\n'.join(rows) + '\n')
+            return {'f0.cif': dest.name}
+
+        launches = [(0, 1), (1, 1), (2, 1826), (2, 1826), (2, 1035), (3, 1035)]
+        args = ['--parent=p', '--candidate=c', '--bundle=b', '--case=both=input']
+        with mock.patch.object(mod, 'fold', fold):
+            with self.assertRaisesRegex(RuntimeError, 'output files differ.*f0.cif') as err:
+                mod.main(args)
+            self.assertIn('candidate Kind 2', str(err.exception))
+            self.assertIn('1826 x2', str(err.exception))
+            self.assertIn('1035 x1', str(err.exception))
+
+            launches.pop()
+            with self.assertRaisesRegex(RuntimeError, 'output files differ.*f0.cif') as err:
+                mod.main(args)
+            self.assertIn('expected', str(err.exception))
+
     def test_main_prevalidates_cases_before_launching_folds(self):
         mod = _load_mod()
         base = ['--parent', 'p', '--candidate', 'c', '--bundle', 'b']
