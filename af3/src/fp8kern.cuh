@@ -335,7 +335,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 8 ? 2 : 3) gridIn8K(const
     const size_t tileRow0 = row0 + warp * 16;
     if (kv8 && j * NC >= WQ && j * NC < 3 * WQ) {        // k or v: e4m3, 8 bytes a lane
       const bool isV = j * NC >= 2 * WQ;
-      uint8_t* dst = kv8 + (isV ? wRows * WQ : (size_t)0) + (j * NC) % WQ;
+      uint8_t* dst = kv8 + (isV && !vt8 ? wRows * WQ : (size_t)0) + (j * NC) % WQ;
       auto e2 = [](uint32_t h) -> uint32_t {
         __half2_raw r; r.x = (unsigned short)(h & 0xFFFF); r.y = (unsigned short)(h >> 16);
         return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);

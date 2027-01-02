@@ -4175,7 +4175,6 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #else
   const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
 #endif
-  const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
   const bool pf80Block12 = fusedRowGin80 || fusedColGin80 ||
                            (C == 128 && !tr && dst == pair && af2pf80::FUSE_GOUT_GIN.want) ||
@@ -4196,6 +4195,18 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // stay held while it runs, and starved of them it blocks - at 2,610 residues the one-pass grid took the
   // memory and the fold went 63.7 -> 104.4 s
   const size_t triRoomBytes = af2TriangleRoom(L, C);
+#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
+  const bool tc5Vt8 = C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && H <= 16 && L >= 384 &&
+                      !fusedRowGin && !fusedColGin && tc5af2grid::ready();
+#else
+  constexpr bool tc5Vt8 = false;
+#endif
+  // A failed TC5 launch can clear vt8. The generic projection can also need
+  // packed K and V, followed by a separate transpose in flash8Run.
+  const bool directVt = f8 && ((ccMajor() == 12 && L >= 512) || useAf2Grid12 || tc5Vt8);
+  const bool kOnly = directVt && !tc5Vt8 && f8p::gridIn8Warps(C, 4 * Wp, pairs, bias != nullptr, H);
+  const size_t kvBytes = f8 ? pairs * Wp * (kOnly ? 1u : 2u) : 0;
+  const size_t vtBytes = f8 ? (size_t)L * Wp * ((L + 63) / 64 * 64) : 0;
 #if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
   const bool af2SpPairWant =
       af2sp::foldActive() &&
@@ -4208,11 +4219,11 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       (!(af2sp80::forceChunk() && af2sp80::isPassActive()) &&
-       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + triRoomBytes,
+       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + kvBytes + vtBytes + triRoomBytes,
                {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"}))) {
 #else
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
-      roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + triRoomBytes,
+      roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + kvBytes + vtBytes + triRoomBytes,
               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
 #endif
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
@@ -4261,15 +4272,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
                : fusedRowGin80 ? af2pf80::FUSE_GIN.out
                : fusedColGin80 ? af2pf80::FUSE_GOUT_GIN.out
                : scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
-    uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
-    // (sm_12x: V written straight into flash8's transposed form from L >= 512, or L >= 256 with coalesced af2grid12)
-#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
-    const bool tc5Vt8 = C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && H <= 16 && L >= 384 &&
-                        !fusedRowGin && !fusedColGin && tc5af2grid::ready();
-    uint8_t* vt8 = ((f8 && ((ccMajor() == 12 && L >= 512) || useAf2Grid12)) || tc5Vt8) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
-#else
-    uint8_t* vt8 = f8 && ((ccMajor() == 12 && L >= 512) || useAf2Grid12) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
-#endif
+    uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", kvBytes) : nullptr;
+    uint8_t* vt8 = directVt ? scratch<uint8_t>("attn.vt8", vtBytes) : nullptr;
     // (a Hopper card: the gate made by the output kernel from the pair, q, k and v alone projected and the attention af3's own four-query
     // kernels - flash90.cuh's GATE_OUT, as pairtrack.cuh asks for it)
     static const bool gateOutOn = hopperKernels();
@@ -4336,9 +4340,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
                af2grid12::runIn(A + "#" + std::to_string(blk), f8, usedQ8, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg,
                                 L, 0, L, tr, Wb, bias, H, stride, tr, kv8, vt8, f8 ? scale * LOG2E : 0.f)) {
 #endif
-    } else if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
+    } else if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp)) {
+      // gridInRaw can choose a tile without a transposed store.
+      vt8 = nullptr;
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12 && !useGo12F16, vt8);
+    }
     half* o = scratch<half>("fatt.o", pairs * Wp);
     if (f8) {
 #if LF_AF2_SEER_SM12

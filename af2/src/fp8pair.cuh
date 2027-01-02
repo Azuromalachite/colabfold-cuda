@@ -22,14 +22,19 @@
 namespace f8p {
 using f8m::F8;
 using f8m::XN_SCALE;
+// A separate K-only allocation is safe when this fallback also writes V transposed.
+inline int gridIn8Warps(int C, int NQ, size_t rows, bool hasBias, int heads) {
+  if (!f8m::on() || LF_FP8_EMULATE || !fp8Tensor() || C != 128 || NQ != 512 || (hasBias && heads > 16)) return 0;
+  const int warps = rows >= (size_t)128 * 188 ? 8 : 4;
+  return fitsSmem(gridIn8Smem(warps)) ? warps : 0;
+}
 // the triangle attention's LN + q/k/v/gate (and pair bias) through gridIn8K: AF2's call (evoformer.cuh) at C 128 and
 // 32-wide heads, on an FP8 card; false where it does not apply
 inline bool gridIn8(const std::string& key, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                     half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
                     uint8_t* kv8, uint8_t* vt8, int C, int NQ, size_t wlo = 0, size_t whi = SIZE_MAX) {
-  if (!f8m::on() || LF_FP8_EMULATE || !fp8Tensor() || C != 128 || NQ != 512 || (bias && heads > 16)) return false;
-  const int warps = rows >= (size_t)128 * 188 ? 8 : 4;
-  if (!fitsSmem(gridIn8Smem(warps))) return false;
+  const int warps = gridIn8Warps(C, NQ, rows, bias != nullptr, heads);
+  if (!warps) return false;
   const f8m::W& w = f8m::weight(key + "/qkvg", Wq, C, NQ);
   const f8m::W* wb = bias ? &f8m::weight(key + "/feat2d", Wb, C, 16) : nullptr;
   CK(launchGridIn8(PAIR16, warps, pair, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, out, n, q0, rows, tr, wb ? wb->wt : nullptr,
