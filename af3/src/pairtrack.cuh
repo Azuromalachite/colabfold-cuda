@@ -7421,7 +7421,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if constexpr (std::is_same_v<T, half>) {
     mx8PairIn = !f8w12Active && !rawBias && !gFused && !anyFused80 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
-                mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs, qk32CompactCtx && !shortPair(pairs, C));
+                mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs, qk32CompactCtx);
   }
 #else
   constexpr bool mx8PairIn = false;
@@ -8617,8 +8617,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
           bool qk32CompactMade = false;
-          const bool qk32AllowNow = qk32CompactCtx && r0 == 0 && rows == (size_t)n && !wide8 &&
-                                    (stride & 7) == 0 && stride >= n &&
+          // Eligibility follows the job. A short last chunk still needs the same Q/K.
+          const bool qk32AllowNow = qk32CompactCtx && !wide8 && (stride & 7) == 0 && stride >= n &&
                                     ((((uintptr_t)qkvgOut | (uintptr_t)bias) & 15u) == 0);
 #endif
 #if LF_MXFP8_GRID_BIAS_SM12

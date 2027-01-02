@@ -6705,7 +6705,15 @@ inline bool flashGrid2R64Sm12Try(const half* qkvg, const half* bias, int stride,
     return false;
   } else {
     const int cc = ccOf();
-    if ((cc != 120 && cc != 121) || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) {
+    size_t minRows = 16;
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+    // The compact BK32 grid has one y block per (row, head). It must consume
+    // even a single trailing row. A full-width reader would use the wrong pitch.
+    if constexpr (std::is_same_v<OT, __nv_bfloat16>) {
+      if (fl90::QK32_COMPACT_WRITTEN) minRows = 1;
+    }
+#endif
+    if ((cc != 120 && cc != 121) || rows < minRows || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) {
       return false;
     }
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) { return false; }

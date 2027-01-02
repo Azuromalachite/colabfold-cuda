@@ -243,7 +243,7 @@ inline bool can1PWide(size_t prs, int C, int N) {
 inline bool qk32CompactEligible(const std::string& pre, int n, size_t rows, int C, int Wd, int heads,
                                 bool allowCompactCtx) {
   if (!allowCompactCtx || C != 256 || Wd != 256 || heads != 4) return false;
-  if (n < fg2r64_sm12::BK32_MIN_N || rows < 16 || rows * (size_t)heads > 65535u) return false;
+  if (n < fg2r64_sm12::BK32_MIN_N || !rows || rows > (size_t)n || (size_t)n * heads > 65535u) return false;
   const size_t psC = 768u, rsC = (size_t)n * 768u;
   if (((rsC | psC) & 31u) != 0) return false;
   if (!lfmath::allowApprox() || !approxAllowed(2)) return false;
@@ -336,7 +336,8 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   }
 #endif
 #if LF_MXFP8_GRID_1P256_SM12
-  if (C == 256 && p->hasTmW64 && can1P256(prs)) {
+  // Pick one or two passes using the full job size for compact Q/K, even on a tail.
+  if (C == 256 && p->hasTmW64 && can1P256(useC ? (size_t)n * n : prs)) {
     if (launchGridInPair1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
       if (outCompact768) *outCompact768 = useC;
