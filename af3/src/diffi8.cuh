@@ -1292,6 +1292,7 @@ inline bool ensureAttrs(bool bigSmem) {
     if (capturingNow()) return false;
     smemAttrNamed((diffI8K<128, 128, 4, 2, 4, false, 2>), (size_t)4 * 256 * 64, "diffi8::128x128_st4");
     smemAttrNamed((diffI8K<128, 128, 4, 2, 4, true, 2>),  (size_t)4 * 256 * 64, "diffi8::128x128_sw_st4");
+    smemAttrNamed((diffI8K<96, 128, 2, 2, 3, true, 3>),   (size_t)3 * 224 * 64, "diffi8::96x128_sw_st3");
     smemAttrNamed((diffI8K<128, 64, 4, 1, 4, false, 3>),  (size_t)4 * 192 * 64, "diffi8::128x64_st4");
     smemAttrNamed((diffI8K<64, 64, 2, 2, 4, false, 4>),   (size_t)4 * 128 * 64, "diffi8::64x64_st4");
 #if LF_DIFF_I8_V2
@@ -1374,6 +1375,25 @@ inline unsigned* launchOverflowFlag() {
 #endif
 }
 
+#ifndef LF_DIFF_I8_OCC_TAIL_SM80
+#define LF_DIFF_I8_OCC_TAIL_SM80 1
+#endif
+#if LF_DIFF_I8_OCC_TAIL_SM80 < 0 || LF_DIFF_I8_OCC_TAIL_SM80 > 1
+#error "LF_DIFF_I8_OCC_TAIL_SM80 must be 0 or 1"
+#endif
+
+// Slowest-SM execution cost accounting for full occupancy waves (`occ` CTAs/SM) plus partial tail wave (`1..occ` CTAs/SM).
+inline float occTailCost(int rows, int N, int sms, int bm, int bn, int occ, float effFull, float effOne) {
+  const int ctas = (N / bn) * ((rows + bm - 1) / bm);
+  if (ctas <= 0 || sms <= 0) return 0.f;
+  const int mps = (ctas + sms - 1) / sms;
+  const int full = (mps - 1) / occ;
+  const int rem = mps - full * occ;
+  const float effRem = (rem >= occ) ? effFull
+      : (occ <= 1 ? effOne : effOne + (effFull - effOne) * ((float)(rem - 1) / (float)(occ - 1)));
+  return (float)(bm * bn) * ((float)(full * occ) / effFull + (float)rem / effRem);
+}
+
 // Launch prepared INT8 IMMA Linear: out [rows, N] (row stride ldy, default N) = alpha * X [rows, K] * W [K, N].
 // If x8Ready is false, quantizes x16 -> (x8, xSc) first.
 inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* xSc, bool x8Ready,
@@ -1383,17 +1403,26 @@ inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* 
   unsigned* const ovf = launchOverflowFlag();
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
 
-  // Straggler-aware tile selection across 128x128 (8w), 128x64 (4w), and 64x64 (4w).
+  // Straggler-aware tile selection across 128x128 (8w, occ=2), 128x64 (4w, occ=3/2), and 64x64 (4w, occ=4/3).
   const int sms = smCount();
-  auto tileCost = [&](int bm, int bn, float effFull, float effLow) -> float {
-    const int ctas = (N / bn) * ((rows + bm - 1) / bm);
-    const int maxPerSm = (ctas + sms - 1) / sms;
-    const float eff = (maxPerSm >= 2) ? effFull : effLow;
-    return (float)(maxPerSm * bm * bn) / eff;
-  };
-  const float c128 = tileCost(128, 128, 1.00f, 0.82f);
-  const float c128x64 = tileCost(128, 64, 0.92f, 0.68f);
-  const float c64 = tileCost(64, 64, 0.76f, 0.55f);
+  float c128, c128x64, c64;
+  if (LF_DIFF_I8_OCC_TAIL_SM80 && ccOf() == 80) {
+    // Penalize 128x64 (2x A traffic, 12w/SM vs 16w/SM, AI=42.7 vs 64) and 64x64 (2x A + 2x B, AI=32)
+    // using real SM occupancy full-wave + partial-tail timing so smaller tiles only win on real SM starvation.
+    c128 = occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
+    c128x64 = occTailCost(rows, N, sms, 128, 64, bigSmem ? 3 : 2, bigSmem ? 0.78f : 0.69f, 0.55f);
+    c64 = occTailCost(rows, N, sms, 64, 64, bigSmem ? 4 : 3, bigSmem ? 0.58f : 0.51f, 0.40f);
+  } else {
+    auto tileCost = [&](int bm, int bn, float effFull, float effLow) -> float {
+      const int ctas = (N / bn) * ((rows + bm - 1) / bm);
+      const int maxPerSm = (ctas + sms - 1) / sms;
+      const float eff = (maxPerSm >= 2) ? effFull : effLow;
+      return (float)(maxPerSm * bm * bn) / eff;
+    };
+    c128 = tileCost(128, 128, 1.00f, 0.82f);
+    c128x64 = tileCost(128, 64, 0.92f, 0.68f);
+    c64 = tileCost(64, 64, 0.76f, 0.55f);
+  }
 
   if (c128 <= c128x64 && c128 <= c64) {
     const dim3 g((unsigned)(N / 128), (unsigned)((rows + 127) / 128));
@@ -1423,6 +1452,17 @@ inline void launchUpSwiglu(const PackedW* pw, const half* x16, int8_t* x8, float
   unsigned* const ovf = launchOverflowFlag();
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
   const int N = 2 * I;
+  if (LF_DIFF_I8_OCC_TAIL_SM80 && ccOf() == 80 && bigSmem) {
+    const int sms = smCount();
+    const float c128 = occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
+    const float c96  = occTailCost(rows, N, sms, 96, 128, 3, 0.93f, 0.70f);
+    if (sms > 0 && c96 < c128) {
+      const dim3 g96((unsigned)(N / 128), (unsigned)((rows + 95) / 96));
+      diffI8K<96, 128, 2, 2, 3, true, 3><<<g96, 128, (size_t)3 * 224 * 64, STREAM>>>(
+          x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, 1.f, ovf);
+      return;
+    }
+  }
   const dim3 g((unsigned)(N / 128), (unsigned)((rows + 127) / 128));
   if (bigSmem)
     diffI8K<128, 128, 4, 2, 4, true, 2><<<g, 256, (size_t)4 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, 1.f, ovf);
