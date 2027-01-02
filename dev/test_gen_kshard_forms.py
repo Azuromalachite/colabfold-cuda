@@ -107,6 +107,33 @@ class TestGenKshardForms(unittest.TestCase):
             self.assertNotIn('pageK<true, 3>', text)
             self.assertEqual(mod.made_in_headers(), {'pageK<true,3>'})
 
+    def test_forms_under_a_switch_are_kept_and_checked(self):
+        mod = _load_mod()
+        f = ['template __global__ void k%d<%d>(int);' % (i, i) for i in range(4)]
+        head = '// The kernels of kshard2_tu.cu. Written by dev/gen_kshard_forms.py.\n'
+        block = '#if LF_SOME_SWITCH   // (note)\n' + f[2] + '\n' + f[3] + '\n#endif\n'
+        whole = head + f[0] + '\n' + block + f[1] + '\n'
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'af3' / 'src' / 'kshard_forms' / '2.inc'
+            path.parent.mkdir(parents=True)
+
+            def run(made, *cli):
+                with mock.patch.object(mod, 'ROOT', td), mock.patch.object(mod, 'forms', return_value=made), \
+                     mock.patch.object(sys, 'stdout', io.StringIO()):
+                    return mod.main([*cli, 'af3', '2', 'unused.o'])
+
+            for made, differs in ((f[:2], False), (f, False), (f[:3], True), (f[:1], True), (f[1:], True)):
+                path.write_text(whole, encoding='utf-8')
+                with self.assertRaises(SystemExit) as e:
+                    run(made, '--check')
+                self.assertEqual(bool(e.exception.code), differs, made)
+            for made in (f[:2], f):                      # (the switch off, on: the block stays, and nothing stands twice)
+                path.write_text(whole, encoding='utf-8')
+                run(made)
+                self.assertEqual(path.read_text(encoding='utf-8'), head + f[0] + '\n' + f[1] + '\n' + block)
+            run(f[:3])                                   # (half a block: its forms go into the plain list)
+            self.assertEqual(path.read_text(encoding='utf-8'), head + ''.join(x + '\n' for x in f[:3]))
+
     def test_main_validates_cli_usage(self):
         mod = _load_mod()
         for bad_argv in ([], ['--check'], ['af3', '1'], ['--check', 'af3', '1'], ['af3', '1', 'a.o', 'extra']):

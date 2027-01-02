@@ -112,6 +112,24 @@ def made_in_headers():
     return out
 
 
+def guarded(text):
+    """The blocks of a list that stand under a switch: [(text of the block, its forms)], and the list's other lines."""
+    blocks, rest, block = [], [], None
+    for l in text.splitlines():
+        if block is None and l.startswith('#if'):
+            block = [l]
+        elif block is None:
+            rest.append(l)
+        else:
+            block.append(l)
+            if l.startswith('#endif'):
+                blocks.append(('\n'.join(block) + '\n', {b for b in block if not b.startswith('#')}))
+                block = None
+    if block is not None:
+        raise RuntimeError('a kernel list has an #if without its #endif')
+    return blocks, rest
+
+
 def main(argv=None):
     cli = sys.argv[1:] if argv is None else list(argv)
     check = bool(cli) and cli[0] == '--check'
@@ -124,10 +142,22 @@ def main(argv=None):
     own = made_in_headers()
     listed = [f for f in forms(obj, skip_cub=(os.path.normpath(port) == 'plm'))
               if re.sub(r'\s', '', f[len('template __global__ void '):].split('(')[0]) not in own]
-    text = f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.\n' + ''.join(f + '\n' for f in listed)
-    if check:
+    try:
         with open(path, encoding='utf-8') as f:
-            old, new = set(f.read().splitlines()), set(text.splitlines())
+            before = f.read()
+    except FileNotFoundError:
+        if check:
+            raise
+        before = ''
+    # A block under a switch stays as it is where the object has all of its forms or none of them (the switch was on, or off).
+    blocks, plain = guarded(before)
+    blocks = [(b, fs) for b, fs in blocks if fs <= set(listed) or not fs & set(listed)]
+    under = {f for b, fs in blocks for f in fs}
+    text = (f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.\n' +
+            ''.join(f + '\n' for f in listed if f not in under) + ''.join(b for b, fs in blocks))
+    if check:
+        old = set(plain) | {f for b, fs in guarded(before)[0] for f in fs if f not in under}
+        new = {l for l in text.splitlines() if l not in under and not any(l in b.splitlines() for b, fs in blocks)}
         for l in sorted(new - old):
             print('missing ', l)
         for l in sorted(old - new):
