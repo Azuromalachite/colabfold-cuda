@@ -2893,7 +2893,7 @@ inline unsigned* gridInOvf() {
 // takesLines: the caller hands q, k and v to flash8LinesRun when `lines` says they are in its order (gridInPK, LF_GRID_LINES)
 struct GridQ8 {
   float qs = 0.f;
-  bool done = false, takesLines = false, lines = false;
+  bool done = false, takesLines = false, lines = false, linesOnly = false;
 #if LF_GRID_QG_PACK
   bool qgPack = false;
 #endif
@@ -2944,6 +2944,11 @@ LF_ONCE_H void gridInAt(const float* pair, const float* lnScale, const float* ln
 #endif
   // one form of the kernel (PT: the pair's type; H, V, G: gridInK's HACC, VT16, NOGATE)
   auto go1 = [&](auto pt, auto H, auto V, auto G) {
+    if (GRID_Q8.linesOnly) {
+      fprintf(stderr, "gridInAt: compact LINES buffer armed but fell back to gridInK (fail-closed, WARPS=%d n=%d q0=%zu rows=%zu wlo=%zu whi=%zu)\n",
+              WARPS, n, q0, rows, wlo, whi);
+      lfExit(1);
+    }
     using PT = decltype(pt);
 #if LF_TRIM16_SM89
     using Ht = decltype(H); using Vt = decltype(V); using Gt = decltype(G);      // (named here: inside `launch` gcc 13 takes them for references)

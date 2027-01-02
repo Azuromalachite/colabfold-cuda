@@ -5286,6 +5286,18 @@ inline int gridBiasStride(int n) {
 #ifndef LF_GRID_CHAIN_F8_HI_SM12
 #define LF_GRID_CHAIN_F8_HI_SM12 1
 #endif
+#ifndef LF_GRID_LINES_CHUNK_SM12
+#define LF_GRID_LINES_CHUNK_SM12 1  // Allow the high-SM sm_120 LINES layout on single-device chunks (more than 2,048 tokens).
+#endif
+#if LF_GRID_LINES_CHUNK_SM12 != 0 && LF_GRID_LINES_CHUNK_SM12 != 1
+#error "LF_GRID_LINES_CHUNK_SM12 must be 0 or 1"
+#endif
+#ifndef LF_GRID_LINES_COMPACT_SM12
+#define LF_GRID_LINES_COMPACT_SM12 1
+#endif
+#if LF_GRID_LINES_COMPACT_SM12 != 0 && LF_GRID_LINES_COMPACT_SM12 != 1
+#error "LF_GRID_LINES_COMPACT_SM12 must be 0 or 1"
+#endif
 #ifndef LF_GRID_LEAN_ALIGNED
 #define LF_GRID_LEAN_ALIGNED 0
 #endif
@@ -5881,6 +5893,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool g128I8 = !fusedGin && !f8 && !lean && grid128_80::prepare(pre, heads, pairs, tr);
       std::string qkvg = g128I8 ? std::string() : qkvgWeight(pre, C, Wd, true);
       std::string wb = g128I8 ? std::string() : paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
+#if LF_GRID_LINES_COMPACT_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && !LF_NO_GRID90
+      const bool linesLoSm12 = (ccOf() == 120 || (LF_GRID_Q8_SM121 && ccOf() == 121)) && gemm16Sms() < 114;
+      const bool compactLinesBase =
+          f8 && PAIR16 && C == 128 && Wd == 128 && heads == 4 && D == 32 &&
+          !tc5a::ready() && !approxGrid && gridQ8Built() &&
+          !stripActive && !g128I8 && !RESIDUAL_INTO && !mg::splitting(pair) &&
+          (!fusedGin || fusedColGin12) &&
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+          !pair_mla::active8(n) &&
+#endif
+          go12::on() && fitsSmem(go12::gridOutGSmem()) && fitsSmem(gridInSmem(GI_WARPS, 64, C)) &&
+          gp12::canRunLines(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                            Wh(qkvg), Wh(wb), bias, n, heads, stride);
+#else
+      constexpr bool linesLoSm12 = false;
+      constexpr bool compactLinesBase = false;
+#endif
 #if LF_VSMOOTH_SM89
       const float* sm89VCorr = (ccOf() == 89 && f8 && !g128I8)
           ? wideVCorr(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd).first : nullptr;
@@ -5943,6 +5972,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         spFixed = 128 * qStrideAlloc * sizeof(half);
       }
 #endif
+      if (compactLinesBase && lean && (size_t)n >= (size_t)(MIN_BLOCKS - 1) * 128u + 1u &&
+          (linesLoSm12 || (LF_GRID_LINES_CHUNK_SM12 && mg::WORLD == 1))) {
+        const size_t nkPad = ((size_t)n + 63u) & ~size_t(63);
+        perRow = (size_t)n * ((size_t)(Wd / 2) + (size_t)Wd) * sizeof(half) + 2u * nkPad * (size_t)Wd;
+        spFixed = 128u * (size_t)(Wd / 2) * sizeof(half);
+      }
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
 #if LF_FL_SP_CONF != 0
       const char* const sp80Pre = sp_conf::amperePre(pre.c_str(), C, heads, D);
@@ -6013,11 +6048,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         const size_t nk = ((size_t)n + 63) / 64 * 64;
 #if LF_GRID_QG_PACK
-        const size_t bytes = (size_t)n * n * ((qStrideAlloc + (size_t)Wd) * 2 + (size_t)(kv8CanHalf ? Wd : 2 * Wd)) +
-                             (size_t)n * Wd * nk + 128 * qStrideAlloc * sizeof(half);
+        const size_t chainQStride = compactLinesBase ? (size_t)(Wd / 2) : qStrideAlloc;
+        const size_t chainKv8Bytes = compactLinesBase
+            ? ((size_t)n * (size_t)Wd * nk)
+            : ((size_t)n * (size_t)n * (size_t)(kv8CanHalf ? Wd : 2 * Wd));
 #else
-        const size_t bytes = (size_t)n * n * (5 * Wd * 2 + 2 * Wd) + (size_t)n * Wd * nk + 128 * 4 * Wd * sizeof(half);
+        const size_t chainQStride = compactLinesBase ? (size_t)(Wd / 2) : (size_t)(4 * Wd);
+        const size_t chainKv8Bytes = compactLinesBase
+            ? ((size_t)n * (size_t)Wd * nk)
+            : ((size_t)n * (size_t)n * (size_t)(2 * Wd));
 #endif
+        const size_t bytes = (size_t)n * n * (chainQStride + (size_t)Wd) * sizeof(half) +
+                             chainKv8Bytes + (size_t)n * (size_t)Wd * nk + 128u * chainQStride * sizeof(half);
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
         if (reuseTg8) {
           const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.chain.tg8.conf" : "grid.chain.tg8";
@@ -6147,13 +6189,28 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool useMla8 = f8 && pair_mla::active8(n) && !gateBias && !fusedGin && !lean && glo == 0 && ghi == n &&
                            C == 128 && Wd == 128 && heads == 4 && D == 32 && (stride & 7) == 0;
 #endif
-#if LF_GRID_QG_PACK
       const size_t chunkR = std::min(R, (size_t)n);
       const size_t chunkPairs = chunkR * (size_t)n;
-      const size_t kv8AllocBytes = kv8CanHalf
-          ? std::max(chunkPairs * (size_t)Wd,
-                     std::min(chunkPairs, (size_t)(MIN_BLOCKS - 1) * 128) * (size_t)(2 * Wd))
-          : chunkPairs * (size_t)(2 * Wd);
+      const size_t nkAlloc = ((size_t)n + 63u) & ~size_t(63);
+      const size_t spanRows = (ghi > glo) ? (size_t)(ghi - glo) : 0;
+      const size_t lastChunkRows = (spanRows && R) ? ((spanRows % R) ? (spanRows % R) : std::min(R, spanRows)) : 0;
+      const bool linesChunkAllowed = linesLoSm12 || (!lean && R >= (size_t)n) || (LF_GRID_LINES_CHUNK_SM12 && mg::WORLD == 1);
+      const bool compactLinesActive = compactLinesBase && glo == 0 && ghi == n &&
+          linesChunkAllowed && (R >= (size_t)n || lean) &&
+          ((lastChunkRows * (size_t)n + 127u) / 128u >= MIN_BLOCKS);
+#if LF_GRID_QG_PACK
+      const size_t qStrideRun = compactLinesActive ? (size_t)(Wd / 2) : qStrideAlloc;
+      const size_t kv8AllocBytes = compactLinesActive
+          ? (chunkR * (size_t)Wd * nkAlloc)
+          : (kv8CanHalf
+              ? std::max(chunkPairs * (size_t)Wd,
+                         std::min(chunkPairs, (size_t)(MIN_BLOCKS - 1) * 128) * (size_t)(2 * Wd))
+              : chunkPairs * (size_t)(2 * Wd));
+#else
+      const size_t qStrideRun = compactLinesActive ? (size_t)(Wd / 2) : (size_t)(4 * Wd);
+      const size_t kv8AllocBytes = compactLinesActive
+          ? (chunkR * (size_t)Wd * nkAlloc)
+          : (chunkPairs * (size_t)(2 * Wd));
 #endif
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       GridWideBias gridWideBias;
@@ -6192,11 +6249,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GRID_STRIP12_HOST
                       : stripActive ? reinterpret_cast<half*>(stripPlan->arena + stripPlan->offQ8)
 #endif
-#if LF_GRID_QG_PACK
-                      : scratch<half>(qkvgScratch, (std::min(R, (size_t)n) * n + 128) * qStrideAlloc);   // padding: the last query block
-#else
-                      : scratch<half>(qkvgScratch, (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
-#endif
+                      : scratch<half>(qkvgScratch, (chunkPairs + 128u) * qStrideRun);   // padding: the last query block
         uint8_t* kv8 = (fusedRowGinG8 && r0 == 0 && prs == pairs) ? f8a::FUSE_GIN_G8.kv8
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                      : (fusedColGin12 && r0 == 0 && prs == pairs) ? goutgin12::FUSE.kv8
@@ -6212,10 +6265,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
                      : f8 ? scratch<uint8_t>((reuseTg8 && kv8AllocBytes <= pairs * (size_t)Wd) ? kv8Scratch : "grid.kv8", kv8AllocBytes) : nullptr;
-#elif LF_GRID_QG_PACK
-                     : f8 ? scratch<uint8_t>("grid.kv8", kv8AllocBytes) : nullptr;
 #else
-                     : f8 ? scratch<uint8_t>("grid.kv8", std::min(R, (size_t)n) * n * 2 * Wd) : nullptr;
+                     : f8 ? scratch<uint8_t>("grid.kv8", kv8AllocBytes) : nullptr;
 #endif
         // (the projection on e4m3 MMAs - fp8host.cuh's gridIn8, gridInK's form - is built and NOT called: measured on a Colab
         // RTX PRO 6000 it is the largest of the three e4m3 forms' deviations from the f16 trunk for the smallest gain,
@@ -6293,12 +6344,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
-#ifndef LF_GRID_LINES_CHUNK_SM12
-#define LF_GRID_LINES_CHUNK_SM12 1  // Allow the high-SM sm_120 LINES layout on single-device chunks (more than 2,048 tokens).
-#endif
-#if LF_GRID_LINES_CHUNK_SM12 != 0 && LF_GRID_LINES_CHUNK_SM12 != 1
-#error "LF_GRID_LINES_CHUNK_SM12 must be 0 or 1"
-#endif
         // Keep the original whole-grid route on every device. Only relax
         // the row count for the single-device layout checked by gp12::run.
         const bool linesShape = whole || (LF_GRID_LINES_CHUNK_SM12 && mg::WORLD == 1 && C == 128 && Wd == 128);
@@ -6344,15 +6389,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                      : stripActive ? (stripPlan->arena + stripPlan->offVt8)
 #endif
                      : vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
-        // GeForce Blackwell, v not written transposed (--no-fp8): gridInK at 16 warps and 16-column stages, 256 rows a block, from 3.5
-        // waves of such blocks (#136: fewer lose to a thin last wave at 221, 256 and 300 tokens on 170 SMs). The same bytes
-#ifndef LF_GRID_IN_WIDE
-#define LF_GRID_IN_WIDE 1
-#endif
 #if LF_GATE_OUT_SM12
         const bool wantGo12 = go12::GATE_OUT12.want;
 #else
         const bool wantGo12 = false;
+#endif
+        if (compactLinesActive) {
+          if (!wantGo12 || GRID_Q8.qs == 0.f || !GRID_Q8.takesLines ||
+              !vtDone || !vt8 || !kv8 || !qkvgOut ||
+              (((uintptr_t)qkvgOut | (uintptr_t)kv8 | (uintptr_t)vt8) & 15u) != 0) {
+            fprintf(stderr, "grid attention: compact LINES precondition failed (fail-closed, n=%d r0=%zu rows=%zu)\n", n, r0, rows);
+            lfExit(1);
+          }
+          GRID_Q8.linesOnly = true;
+        }
+        // GeForce Blackwell, v not written transposed (--no-fp8): gridInK at 16 warps and 16-column stages, 256 rows a block, from 3.5
+        // waves of such blocks (#136: fewer lose to a thin last wave at 221, 256 and 300 tokens on 170 SMs). The same bytes
+#ifndef LF_GRID_IN_WIDE
+#define LF_GRID_IN_WIDE 1
 #endif
         const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && !wantGo12 && ccOf() == 120 && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
@@ -6469,7 +6523,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                    vt8 == toutgin8h12::FUSE.vt8 && bias == toutgin8h12::FUSE.bias && go12::GATE_OUT12.want &&
                    GRID_Q8.qs == 0.f && !GRID_Q8.lines &&
 #if LF_GRID_QG_PACK
-                   !wantQgPack && qStrideAlloc == (size_t)(4 * Wd) &&
+                   !wantQgPack && qStrideRun == (size_t)(4 * Wd) &&
 #endif
                    !GRID_Q8.done) {
           go12::GATE_OUT12.in = true;
@@ -6685,6 +6739,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         bool pagedRow = false;
         const bool q8 = GRID_Q8.done, lines = GRID_Q8.lines;
+        if (compactLinesActive && (!q8 || !lines)) {
+          fprintf(stderr, "grid attention: compact LINES requested but producer did not honor LINES (fail-closed, q8=%d lines=%d n=%d r0=%zu rows=%zu)\n",
+                  (int)q8, (int)lines, n, r0, rows);
+          lfExit(1);
+        }
 #if LF_GRID_QG_PACK
         const bool qgPack = q8 && GRID_Q8.qgPack;
         // Post-launch guard ensuring buffer layout matched the kernel that wrote qkvgOut.
@@ -7050,7 +7109,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             (!fusedGin || (consumedRowGin8h12 && go12::GATE_OUT12.in)) && !g128I8 &&
             C == 128 && Wd == 128 && f8 && vtDone && !q8 && !lines &&
 #if LF_GRID_QG_PACK
-            !qgPack && qStrideAlloc == 4 * Wd &&
+            !qgPack && qStrideRun == (size_t)(4 * Wd) &&
 #endif
             go12::GATE_OUT12.att && goutgin8h12::FUSE.want) {
           if (goutgin8h12::tryRun(gathered, Wh(pre + ".outputProjection"), go12::GATE_OUT12.Wq,
