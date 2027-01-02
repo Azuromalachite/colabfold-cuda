@@ -357,6 +357,41 @@ inline bool wavesFilled512(size_t pp) {
   const size_t blocks = (pp + 127) / 128, per = (size_t)2 * sms, waves = (blocks + per - 1) / per;
   return blocks * 100 >= waves * per * 63;
 }
+#if LF_TRI_LIVE_PROD_SM86
+template <class PT, class TA, int C, int W, bool ONE>
+inline bool kernHasSm86Parity() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
+  static LF_TLS signed char ok[64] = {};
+  if (ok[dev] != 0) return ok[dev] > 0;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  int maj = 0, min = 0;
+  cudaFuncAttributes fa{};
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaFuncGetAttributes(&fa, (triInI8K<PT, TA, C, W, ONE, true>)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  ok[dev] = (maj * 10 + min == 86 && fa.ptxVersion == 86) ? 1 : -1;
+  return ok[dev] > 0;
+}
+template <class PT, class TA, int C>
+inline bool hasLiveParity86(size_t pp, bool one = false) {
+#if LF_TRI8_WIDE_SM89
+  const int sms = smCount();
+#else
+  static const int sms = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
+#endif
+  if (one) return kernHasSm86Parity<PT, TA, C, 4, true>();
+  if ((pp + 127) / 128 * 4 <= (size_t)sms * 5) return kernHasSm86Parity<PT, TA, C, 2, false>();
+  return kernHasSm86Parity<PT, TA, C, 4, false>();
+}
+#endif
 template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
                 TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}, const unsigned char* WqOne = nullptr, int K = C) {
@@ -369,15 +404,8 @@ inline void run(const float* pair, const float* mask, const float* lnScale, cons
   const size_t pp = rm.J ? rm.size : (size_t)np * np;
   if (rm.J) cs = rm.size;
 #if LF_TRI_LIVE_PROD_SM86
-  static LF_TLS int cc86[64] = {};
-  int dev = 0; CK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 64 && !cc86[dev]) {
-    int maj = 0, min = 0;
-    CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
-    CK(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev));
-    cc86[dev] = maj * 10 + min;
-  }
-  const int kGran = (dev >= 0 && dev < 64 && cc86[dev] == 86) ? ((WqOne && (!a || !b)) ? 16 : 8) : 32;
+  const bool useOne86 = WqOne && (!a || !b);
+  const int kGran = hasLiveParity86<PT, TA, C>(pp, useOne86) ? (useOne86 ? 16 : 8) : 32;
   const int kLive = (K > 0 && K < C && K % kGran == 0) ? K : C;
 #else
   const int kLive = (K > 0 && K < C && K % 32 == 0) ? K : C;

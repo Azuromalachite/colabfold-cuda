@@ -1283,7 +1283,7 @@ LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBat
           if (t != want || splitk > 1) continue;
           cublasLtMatmulHeuristicResult_t chk{};
           if (cublasLtMatmulAlgoCheck(lt80[dev], pl.op, pl.l, pl.l, pl.lp, pl.lp, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
-              chk.workspaceSize == 0) {
+              chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize == 0) {
             pl.algo = res[i].algo;
             pl.ok = true;
           }
