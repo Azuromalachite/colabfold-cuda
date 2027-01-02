@@ -322,8 +322,13 @@ inline void orderPlanes(int seg, bool f32) {
   CK(cudaMemcpyAsync(hz.data(), size, units * 8, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(hp.data(), p, units * 8, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(hs.data(), share, units * 8, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
-  std::vector<std::vector<int>> held; held.reserve(layers.size());
-  std::vector<void*> tmp;
+  CK(lfFree(p)); CK(lfFree(e)); CK(lfFree(share)); CK(lfFree(tot)); CK(lfFree(size));
+
+  // The tables must outlive their asynchronous copies. Keep the edits in layer
+  // order, including a zero output (K == 0), and size scratch only for reorders.
+  struct Plan { const Layer* layer; int K, live; std::vector<int> table; };
+  std::vector<Plan> plans; plans.reserve(layers.size());
+  size_t maxC = 0;
   for (const Layer& l : layers) {
     const int C = l.C;
     const double top = *std::max_element(hz.begin() + l.at, hz.begin() + l.at + C);
@@ -331,7 +336,7 @@ inline void orderPlanes(int seg, bool f32) {
     fprintf(stderr, "update size: %s %.3g\n", l.pre.c_str(), top);
 #endif
     if (lfmath::allowApprox() && top < LF_SPENT_RMS) {
-      CK(cudaMemsetAsync(const_cast<float*>(M.dev(l.pre + ".outputProjection")), 0, (size_t)C * C * 4, STREAM));
+      plans.push_back({&l, 0, 0, {}});
       continue;
     }
     double sum = 0; for (int k = 0; k < C; ++k) sum += hp[l.at + k];
@@ -344,14 +349,28 @@ inline void orderPlanes(int seg, bool f32) {
 #endif
     if (K >= C) continue;
     // the host's tables in one buffer: from [C] (a new plane's old one, or -1), then the planes that are gone
-    const int nGone = C - live, spare = K - live, nU = spare / 2, nV = spare - nU;
     std::vector<int> t(order.begin(), order.begin() + live);
     std::sort(t.begin(), t.end()); t.resize(C, -1);
     t.insert(t.end(), order.begin() + live, order.end()); std::sort(t.begin() + C, t.end());
-    held.push_back(std::move(t));
-    int* dt = nullptr; float* w = nullptr;
-    CK(keptMalloc(&dt, (size_t)2 * C * 4)); CK(keptMalloc(&w, (size_t)2 * C * C * 4)); tmp.push_back(dt); tmp.push_back(w);
-    CK(cudaMemcpyAsync(dt, held.back().data(), held.back().size() * 4, cudaMemcpyHostToDevice, STREAM));
+    maxC = std::max(maxC, (size_t)C);
+    plans.push_back({&l, K, live, std::move(t)});
+  }
+  // A table has C + (C - live) entries. The column kernels write 2*C*C
+  // floats and the row kernel C*C + 2*C. Each copy back precedes reuse on STREAM.
+  int* dt = nullptr; float* w = nullptr;
+  if (maxC) {
+    CK(keptMalloc(&dt, 2 * maxC * sizeof(int)));
+    CK(keptMalloc(&w, 2 * maxC * maxC * sizeof(float)));
+  }
+  for (const Plan& plan : plans) {
+    const Layer& l = *plan.layer;
+    const int C = l.C, K = plan.K, live = plan.live;
+    if (!K) {
+      CK(cudaMemsetAsync(const_cast<float*>(M.dev(l.pre + ".outputProjection")), 0, (size_t)C * C * 4, STREAM));
+      continue;
+    }
+    const int nGone = C - live, spare = K - live, nU = spare / 2, nV = spare - nU;
+    CK(cudaMemcpyAsync(dt, plan.table.data(), plan.table.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
     for (const char* part : {".projection", ".gate"}) {
       float* W0 = const_cast<float*>(M.dev(l.pre + part));
       orderColumnsK<<<1024, 256, 0, STREAM>>>(W0, dt, C, w);
@@ -365,8 +384,8 @@ inline void orderPlanes(int seg, bool f32) {
     PLANES[l.pre] = {K, live};
   }
   CK(cudaStreamSynchronize(STREAM));
-  for (void* q : tmp) CK(cudaFree(q));
-  CK(cudaFree(p)); CK(cudaFree(e)); CK(cudaFree(share)); CK(cudaFree(tot)); CK(cudaFree(size));
+  if (dt) CK(lfFree(dt));
+  if (w) CK(lfFree(w));
 #else
   (void)seg;
 #endif
