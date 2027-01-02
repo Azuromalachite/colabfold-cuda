@@ -5118,9 +5118,11 @@ static_assert((int64_t)TOPK * (int64_t)ZEROYBH_MAX_Q <= INT32_MAX, "Q15 int32 at
 inline constexpr float ZEROYBH_HALF_MAX = 65504.0f;       // max finite IEEE-754 FP16
 inline constexpr float ZEROYBH_Q15_MAX_F = 2147483520.0f; // largest float <= INT32_MAX
 inline constexpr int32_t ZEROYBH_Q15_MAX_I32 = 2147483520;
-// 7 normalized slots (sum wg <= 1 + eps) with |u_k| <= 65504 stay <= 2,146,435,072 + ~eps < INT32_MAX (1,048,575 Q15 headroom).
-static_assert((int64_t)65504 * (int64_t)32768 + (int64_t)TOPK <= (int64_t)INT32_MAX,
-              "Q15 65504 normalized 7-slot int32 headroom");
+// With nonnegative routing weights summing to <= 1 + 1/4096, bound the
+// absolute sum, so every atomic order fits. Allow 64 Q15 units per product
+// (half a float ULP just below 2^31) and one for rounding to an integer.
+static_assert((double)ZEROYBH_HALF_MAX * ZEROYBH_SCALE * (1.0 + 1.0 / 4096) + 65.0 * TOPK <= INT32_MAX,
+              "Q15 headroom including normalization and rounding");
 static_assert((int64_t)ZEROYBH_Q15_MAX_I32 <= (int64_t)INT32_MAX,
               "Q15 65504 clamp fits signed int32");
 #endif
