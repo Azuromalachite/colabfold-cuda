@@ -3582,16 +3582,27 @@ inline void e8SatReport() {
     CK(cudaMemsetAsync(d, 0, 16, STREAM));
   }
 }
-// a weight packed s8 once, by name (forgotten with the derived weights)
-template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
-  static LF_TLS std::map<std::string, unsigned char*> made;
+// A packed s8 weight by name or Wout pointer, forgotten with the derived weights.
+// A graph may be discarded without ever running its pack. Keep the address, but
+// only reuse the contents after an eager enqueue on the reader's stream.
+template <class Key, class Pack> inline const unsigned char* i8Packed(const Key& key, size_t bytes, Pack&& pack) {
+  struct Entry { unsigned char* d = nullptr; bool eager = false; };
+  static LF_TLS std::map<Key, Entry> made;
   static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
-  auto it = made.find(key);
-  if (it != made.end()) return it->second;
-  unsigned char* d; CK(keptMalloc(&d, bytes));
-  pack(d);
-  return made.emplace(key, d).first->second;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) if (v.d) CK(cudaFreeAsync(v.d, STREAM)); made.clear(); });
+    hooked = true;
+  }
+  auto& entry = made[key];
+  if (!entry.d) CK(keptMalloc(&entry.d, bytes));
+  if (!entry.eager) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(STREAM, &cap));
+    pack(entry.d);
+    CK(cudaGetLastError());
+    entry.eager = cap == cudaStreamCaptureStatusNone;
+  }
+  return entry.d;
 }
 // (an SM that holds `blocksAnSm` blocks of `bytes` shared memory each: an A100's 164 KB, not an sm_86 card's 100)
 inline bool smHolds(int blocksAnSm, size_t bytes) {

@@ -333,14 +333,9 @@ __global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q)
 #endif
 // (the packed weight of each Wout, kept: a fold's forty-eight)
 template <int C> inline const unsigned char* packed(const half* Wout) {
-  static LF_TLS std::map<const half*, unsigned char*> made;
-  static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
-  auto it = made.find(Wout);
-  if (it != made.end()) return it->second;
-  unsigned char* d; CK(keptMalloc(&d, (size_t)(C / NC) * Sz<C>::TILE));
-  packK<C><<<C, C, 0, STREAM>>>(Wout, d);
-  return made.emplace(Wout, d).first->second;
+  return i8Packed(Wout, (size_t)(C / NC) * Sz<C>::TILE, [&](unsigned char* d) {
+    packK<C><<<C, C, 0, STREAM>>>(Wout, d);
+  });
 }
 // true where it ran: an Ampere card (int8Asked) whose SM holds three blocks, a bf16 pair
 template <class T2, int C = 256>
