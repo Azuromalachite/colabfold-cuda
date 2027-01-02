@@ -184,9 +184,9 @@ inline bool can1PBig(size_t prs, int C, bool ignoreWave = false) {
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
   if (ccOf() != 120 && ccOf() != 121) return false;
 #if LF_MXFP8_GRID_1PBIG_448_SM12
-  if (C != 320 && C != 384 && C != 448 && C != 512) return false;
+  if (C != 320 && C != 384 && C != 448 && C != 512 && !((LF_WIDE_F8L128_SM12 & 1) && ignoreWave && C == 256)) return false;
 #else
-  if (C != 320 && C != 384 && C != 512) return false;
+  if (C != 320 && C != 384 && C != 512 && !((LF_WIDE_F8L128_SM12 & 1) && ignoreWave && C == 256)) return false;
 #endif
 #else
   if (ccOf() != 120) return false;
@@ -461,7 +461,11 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
 
   const int N = 4 * Wd;
 #if LF_MXFP8_GRID_1P256_SM12
-  if (C == 256 && heads <= 8 && p->hasTmW64 && can1P256(prs)) {
+  if (C == 256 && heads <= 8 && p->hasTmW64 && can1P256(prs)
+#if LF_MOL1_F8L128_SM12
+      && !f8Opt
+#endif
+     ) {
     if (launchGridInPairBias1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
@@ -475,20 +479,33 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   const bool extHeadOk = (C == 384) ? (heads <= 12) : (heads <= 16);
 #if LF_MXFP8_GRID_1PBIG_448_SM12
   const bool extLenOk = (heads <= 8) || (C == 448 || C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
-  if ((C == 320 || C == 384 || C == 448 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C)) {
+  const bool wideF8Bias256 =
+#if LF_MOL1_F8L128_SM12
+      ((LF_WIDE_F8L128_SM12 & 1) && f8Opt && C == 256);
+#else
+      false;
+#endif
+  if ((C == 320 || C == 384 || C == 448 || C == 512 || wideF8Bias256) && extHeadOk && extLenOk && can1PBig(prs, C, wideF8Bias256)) {
 #else
   const bool extLenOk = (heads <= 8) || (C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
-  if ((C == 320 || C == 384 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C)) {
+  const bool wideF8Bias256 =
+#if LF_MOL1_F8L128_SM12
+      ((LF_WIDE_F8L128_SM12 & 1) && f8Opt && C == 256);
+#else
+      false;
+#endif
+  if ((C == 320 || C == 384 || C == 512 || wideF8Bias256) && extHeadOk && extLenOk && can1PBig(prs, C, wideF8Bias256)) {
 #endif
 #else
   if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C)) {
 #endif
     CK(cudaGetLastError());
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_BIAS_SM12
-    if (f8Opt && C == 320 && launchGridInPairBias1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
-                                                         *f8Opt,
-                                                         pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
-                                                         n, N, Wd, ovf, STREAM)) {
+    if (f8Opt && (C == 320 || ((LF_WIDE_F8L128_SM12 & 1) && C == 256) || ((LF_WIDE_F8L128_SM12 & 2) && C == 384)) &&
+        launchGridInPairBias1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
+                                    *f8Opt,
+                                    pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
+                                    n, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
