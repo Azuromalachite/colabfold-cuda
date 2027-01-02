@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 def output_store(source):
     function = excerpt(source, "FL90_DEVI void writeOut4x4(", "\n}\n")
     row = excerpt(function, "  const bool live = row0 + wg", ";")
-    query = excerpt(function, "    const int i = qOff + warp", ";")
+    query = excerpt(function, "\n    const int i = qOff + warp", ";")
     store = excerpt(function, "      const uint32_t s01 =", " = out4;")
     assignment = "*reinterpret_cast<uint4*>("
     if store.count(assignment) != 1 or not store.endswith(" = out4;"):

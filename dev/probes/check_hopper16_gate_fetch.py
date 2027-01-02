@@ -20,7 +20,7 @@ def extract(common):
     output = excerpt(common, "FL90_DEVI void writeOut4x4(", "\n}\n")
     live = excerpt(output, "  const bool live = row0 + wg", ";")
     gated = excerpt(output, "    if constexpr (GATED == 2) {", "    } else if constexpr (GATED == 1) {")
-    query = excerpt(output, "    const int i = qOff + warp", ";")
+    query = excerpt(output, "\n    const int i = qOff + warp", ";")
     gate_read = gated.removeprefix("    if constexpr (GATED == 2) {\n")
     gate_read = gate_read[:gate_read.index("      lanes4x4w(tig, r);")]
     gate_read = gate_read.replace("      uint32_t r[4];\n", "", 1)
