@@ -1,70 +1,70 @@
 {
  "chains": {
   "atoms": 191,
-  "caca_mean": 14.04,
-  "caca_min": 5.253,
+  "caca_mean": 14.043,
+  "caca_min": 5.27,
   "residues": 23
  },
  "chirality": {
   "atoms": 1181,
-  "caca_mean": 10.528,
-  "caca_min": 1.156,
+  "caca_mean": 10.529,
+  "caca_min": 1.171,
   "residues": 133
  },
  "conditions": {
   "atoms": 157,
-  "caca_mean": 10.75,
-  "caca_min": 1.516,
+  "caca_mean": 10.77,
+  "caca_min": 1.534,
   "residues": 22
  },
  "conditions-interactions": {
   "atoms": 657,
-  "caca_mean": 16.678,
-  "caca_min": 5.96,
+  "caca_mean": 16.682,
+  "caca_min": 5.953,
   "residues": 80
  },
  "conditions-termini": {
   "atoms": 511,
-  "caca_mean": 17.115,
-  "caca_min": 6.118,
+  "caca_mean": 17.109,
+  "caca_min": 6.126,
   "residues": 65
  },
  "crdgroups": {
   "atoms": 311,
-  "caca_mean": 5.668,
-  "caca_min": 1.92,
+  "caca_mean": 5.669,
+  "caca_min": 1.937,
   "residues": 39
  },
  "examples-binder": {
-  "atoms": 738,
-  "caca_mean": 3.806,
-  "caca_min": 3.741,
+  "atoms": 742,
+  "caca_mean": 3.805,
+  "caca_min": 3.729,
   "residues": 88
  },
  "examples-monomer": {
   "atoms": 713,
   "caca_mean": 3.823,
-  "caca_min": 3.763,
+  "caca_min": 3.758,
   "residues": 89
  },
  "flat": {
   "atoms": 515,
-  "caca_mean": 11.674,
-  "caca_min": 3.109,
+  "caca_mean": 11.678,
+  "caca_min": 3.104,
   "residues": 63
  },
  "fold": {
   "atoms": 459,
   "caca_mean": 3.811,
-  "caca_min": 3.729,
+  "caca_min": 3.726,
   "pre_oracle": true,
   "residues": 53
  },
  "groups-5o45": {
   "atoms": 913,
-  "caca_mean": 3.788,
-  "caca_min": 2.962,
-  "motif_rmsd": 0.381,
+  "caca_mean": 3.79,
+  "caca_min": 2.98,
+  "motif_rmsd": 0.38,
   "pre_oracle": true,
   "residues": 115
  },
@@ -76,8 +76,8 @@
  },
  "metrics": {
   "atoms": 1491,
-  "caca_mean": 3.823,
-  "caca_min": 3.573,
+  "caca_mean": 3.824,
+  "caca_min": 3.575,
   "motif_rmsd": 0.181,
   "pre_oracle": true,
   "residues": 185
@@ -89,182 +89,182 @@
   "residues": 18
  },
  "oracle-apo": {
-  "atoms": 1397,
+  "atoms": 1377,
   "caca_mean": 3.818,
-  "caca_min": 3.101,
+  "caca_min": 3.05,
   "pre_oracle": true,
   "residues": 183
  },
  "oracle-apo-mono": {
   "atoms": 500,
-  "caca_mean": 3.743,
-  "caca_min": 3.668,
+  "caca_mean": 3.744,
+  "caca_min": 3.642,
   "pre_oracle": true,
   "residues": 100
  },
  "oracle-binder": {
-  "atoms": 1386,
-  "caca_mean": 3.823,
+  "atoms": 1408,
+  "caca_mean": 3.819,
   "caca_min": 3.322,
   "pre_oracle": true,
   "residues": 185
  },
  "oracle-both": {
-  "atoms": 1397,
+  "atoms": 1377,
   "caca_mean": 3.818,
-  "caca_min": 3.101,
+  "caca_min": 3.05,
   "pre_oracle": true,
   "residues": 183
  },
  "oracle-disco": {
-  "atoms": 1021,
-  "caca_mean": 3.81,
-  "caca_min": 3.078,
+  "atoms": 1009,
+  "caca_mean": 3.816,
+  "caca_min": 3.51,
   "pre_oracle": true,
   "residues": 133
  },
  "oracle-dna": {
-  "atoms": 1382,
-  "caca_mean": 3.823,
-  "caca_min": 3.595,
+  "atoms": 1342,
+  "caca_mean": 3.819,
+  "caca_min": 3.589,
   "pre_oracle": true,
   "residues": 147
  },
  "oracle-groups": {
   "atoms": 913,
-  "caca_mean": 3.788,
-  "caca_min": 2.962,
-  "motif_rmsd": 0.381,
+  "caca_mean": 3.79,
+  "caca_min": 2.98,
+  "motif_rmsd": 0.38,
   "pre_oracle": true,
   "residues": 115
  },
  "oracle-motif": {
   "atoms": 488,
-  "caca_mean": 3.797,
-  "caca_min": 3.216,
-  "motif_rmsd": 0.457,
+  "caca_mean": 3.801,
+  "caca_min": 3.211,
+  "motif_rmsd": 0.459,
   "pre_oracle": true,
   "residues": 67
  },
  "oracle-ppi": {
-  "atoms": 1397,
+  "atoms": 1377,
   "caca_mean": 3.818,
-  "caca_min": 3.101,
+  "caca_min": 3.05,
   "pre_oracle": true,
   "residues": 183
  },
  "oracle-sm": {
-  "atoms": 1021,
-  "caca_mean": 3.81,
-  "caca_min": 3.078,
+  "atoms": 1009,
+  "caca_mean": 3.816,
+  "caca_min": 3.51,
   "pre_oracle": true,
   "residues": 133
  },
  "oracle-uncond": {
   "atoms": 500,
-  "caca_mean": 3.743,
-  "caca_min": 3.668,
+  "caca_mean": 3.744,
+  "caca_min": 3.642,
   "pre_oracle": true,
   "residues": 100
  },
  "order": {
   "atoms": 952,
-  "caca_mean": 11.633,
-  "caca_min": 2.256,
+  "caca_mean": 11.622,
+  "caca_min": 2.234,
   "residues": 115
  },
  "partial": {
   "atoms": 453,
-  "caca_mean": 7.295,
-  "caca_min": 2.07,
+  "caca_mean": 7.294,
+  "caca_min": 2.075,
   "residues": 67
  },
  "partial-1brs": {
-  "atoms": 872,
-  "caca_mean": 3.787,
+  "atoms": 871,
+  "caca_mean": 3.788,
   "caca_min": 3.364,
   "pre_oracle": true,
   "residues": 108
  },
  "partial-couple": {
   "atoms": 504,
-  "caca_mean": 20.141,
-  "caca_min": 2.232,
+  "caca_mean": 20.144,
+  "caca_min": 2.251,
   "residues": 67
  },
  "partial-t": {
   "atoms": 483,
-  "caca_mean": 42.146,
-  "caca_min": 2.816,
+  "caca_mean": 42.159,
+  "caca_min": 2.808,
   "residues": 67
  },
  "ranged": {
-  "atoms": 149,
-  "caca_mean": 4.333,
-  "caca_min": 2.1,
+  "atoms": 147,
+  "caca_mean": 4.313,
+  "caca_min": 2.158,
   "residues": 24
  },
  "raw-1brs": {
   "atoms": 1552,
-  "caca_mean": 13.321,
-  "caca_min": 2.858,
+  "caca_mean": 13.322,
+  "caca_min": 2.845,
   "residues": 199
  },
  "raw-6mrr": {
   "atoms": 568,
-  "caca_mean": 13.385,
-  "caca_min": 4.385,
+  "caca_mean": 13.379,
+  "caca_min": 4.433,
   "residues": 68
  },
  "raw-7m5w": {
   "atoms": 1172,
-  "caca_mean": 10.505,
-  "caca_min": 2.519,
+  "caca_mean": 10.507,
+  "caca_min": 2.538,
   "residues": 87
  },
  "raw-bcif": {
   "atoms": 1172,
-  "caca_mean": 10.505,
-  "caca_min": 2.519,
+  "caca_mean": 10.507,
+  "caca_min": 2.538,
   "residues": 87
  },
  "sampling": {
   "atoms": 174,
-  "caca_mean": 4.897,
-  "caca_min": 2.031,
+  "caca_mean": 4.896,
+  "caca_min": 2.029,
   "residues": 30
  },
  "structure": {
-  "atoms": 1478,
+  "atoms": 1476,
   "caca_mean": 3.806,
-  "caca_min": 3.661,
+  "caca_min": 3.662,
   "pre_oracle": true,
   "residues": 183
  },
  "structure-contig": {
-  "atoms": 471,
-  "caca_mean": 3.799,
-  "caca_min": 3.692,
+  "atoms": 472,
+  "caca_mean": 3.797,
+  "caca_min": 3.69,
   "pre_oracle": true,
   "residues": 63
  },
  "structure-fold": {
   "atoms": 521,
   "caca_mean": 3.8,
-  "caca_min": 3.733,
+  "caca_min": 3.742,
   "pre_oracle": true,
   "residues": 67
  },
  "structure-fold2": {
-  "atoms": 1302,
-  "caca_mean": 3.946,
-  "caca_min": 1.777,
+  "atoms": 1326,
+  "caca_mean": 3.945,
+  "caca_min": 1.745,
   "residues": 183
  },
  "unindexed": {
   "atoms": 587,
-  "caca_mean": 3.816,
-  "caca_min": 3.72,
+  "caca_mean": 3.813,
+  "caca_min": 3.731,
   "pre_oracle": true,
   "residues": 72
  }

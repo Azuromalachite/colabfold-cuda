@@ -19,7 +19,7 @@
 #include <cuda_fp16.h>
 
 #ifndef LF_RFD4P_PAIRBIAS80
-#define LF_RFD4P_PAIRBIAS80 0
+#define LF_RFD4P_PAIRBIAS80 1
 #endif
 
 #ifndef LF_RFD4P_PAIRBIAS80_SM89
