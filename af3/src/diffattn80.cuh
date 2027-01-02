@@ -276,7 +276,7 @@ template <int MT, bool KV2B1, int LAST = 48>
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 4 : 3, smem48(MT, KV2B1)))
 diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
             half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (tryRun()/qkvOnlySelect())
@@ -795,7 +795,7 @@ __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 6 : 4, smem32(MT)))
 diffAttn32K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
             half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias,
             float skipTau, unsigned* __restrict__ ovf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ = 64 * MT;
@@ -1074,7 +1074,7 @@ __global__ void __launch_bounds__(128, fitBlocks(KV2B1 ? 3 : 4, smem32Pack(KV2B1
 diffAttn32PackK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                 half* __restrict__ out, int n, int heads, int rows, float scale, const float* __restrict__ qBias,
                 float skipTau, unsigned* __restrict__ ovf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ_W = 32;
@@ -1449,7 +1449,7 @@ __global__ void __launch_bounds__(128)
 quantBiasHalfToI8Perm16K(const half* __restrict__ biasHalf, int stride16,
                          int8_t* __restrict__ biasI8, half* __restrict__ biasSc, int stride8,
                          int n, int heads)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
@@ -1531,7 +1531,7 @@ template <int MT>
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 4 : 3, smem48Bias8(MT)))
 diffAttn48Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI8, const half* __restrict__ biasSc,
                  int stride8, half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 48, BQ = 64 * MT;
@@ -1816,7 +1816,7 @@ __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 6 : 4, smem32Bias8(MT
 diffAttn32Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI8, const half* __restrict__ biasSc,
                  int stride8, half* __restrict__ out, int n, int heads, int nq, float scale,
                  const float* __restrict__ qBias, float skipTau, unsigned* __restrict__ ovf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ = 64 * MT;
@@ -2108,7 +2108,7 @@ __global__ void __launch_bounds__(128, fitBlocks(4, smem32PackBias8()))
 diffAttn32PackBias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI8, const half* __restrict__ biasSc,
                      int stride8, half* __restrict__ out, int n, int heads, int rows, float scale,
                      const float* __restrict__ qBias, float skipTau, unsigned* __restrict__ ovf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ_W = 32;

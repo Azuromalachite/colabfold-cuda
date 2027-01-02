@@ -153,7 +153,7 @@ __device__ __forceinline__ void mma_pv_dense_m64n64k16_h16(uint32_t (&d)[16], ui
 template <int ORD>
 __global__ void __launch_bounds__(128, 4)
 atomAtt2HDenseRsK(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_ATOMATT90_SM90
   __shared__ __align__(1024) uint8_t sm[16384 + 16384 + 64];
@@ -356,7 +356,7 @@ atomAtt2HDenseRsK(const __grid_constant__ Params p)
 template <int ORD>
 __global__ void __launch_bounds__(128, 5)
 atomAtt2HDenseRsHaccK(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_ATOMATT90_SM90
   __shared__ __align__(1024) uint8_t sm[16384 + 16384 + 64];
@@ -575,7 +575,7 @@ atomAtt2HDenseRsHaccK(const __grid_constant__ Params p)
 // q biases are loaded in front of the PDL wait. A sum past 65,504 raises the fold's overflow flag, and the fold runs again in f32.
 // opus-55-opt-h100's atomAttentionWg90K<true, 6, true, true> (#949 and before), with a null q bias allowed.
 __global__ void __launch_bounds__(128, 6) atomAttWin6K(const __grid_constant__ WinParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_ATOMATT90_SM90
   extern __shared__ __align__(1024) uint8_t smem[];

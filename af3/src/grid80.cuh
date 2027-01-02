@@ -208,7 +208,7 @@ template <int C>
 __global__ void packRF80I8K(const half* __restrict__ Wq, const half* __restrict__ Wk,
                             const half* __restrict__ Wv, const half* __restrict__ Wg,
                             const half* __restrict__ Wb, int Wd, int heads, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_80UP || LF_NEVER_CC8) LF_TRAP      // (int8Asked() or ccOf() == 89 && fp8Tensor())
   const int bidx = (int)blockIdx.x;
@@ -993,7 +993,7 @@ gridBiasI8Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
 __global__ void packWqF16SlabK(const half* __restrict__ Wq, const half* __restrict__ Wk,
                                const half* __restrict__ Wv, const half* __restrict__ Wg,
                                int C, int Wd, half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int NQ = 4 * Wd;

@@ -44,7 +44,7 @@ __device__ __forceinline__ void arriveEven(uint64_t* m) {
 __device__ __forceinline__ float sigm(float g) { return 1.f / (1.f + __expf(-g)); }
 
 __global__ void __launch_bounds__(NTHR, 1) gluTc(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   extern __shared__ __align__(1024) unsigned char sm[];
@@ -229,7 +229,7 @@ struct TriParams {
 __host__ __device__ constexpr uint32_t triSmem(int kch, int ns) { return (uint32_t)(kch + ns) * 16384 + 4096 + 512; }
 constexpr int TRI_NTHR = 320;     // (warps 0-3 the epilogue, 4-7 LN(x), 8 the loads, 9 the products)
 __global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__ TriParams p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   extern __shared__ __align__(1024) unsigned char sm[];

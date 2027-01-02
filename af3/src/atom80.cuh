@@ -156,7 +156,7 @@ __device__ __forceinline__ float adaEps() { return RAW ? 0.1f : 1e-5f; }
 __global__ void packAtomQkv80K(const half* __restrict__ wq, const half* __restrict__ wg,
                                const half* __restrict__ wk, const half* __restrict__ wv,
                                half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const size_t e8 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e8 >= 8192) return;
@@ -913,7 +913,7 @@ __device__ __forceinline__ void sampleRows(int warp, int q0, int q1, int c4,
 template <bool CHAINED, int START_SRC>
 __global__ void __launch_bounds__(320, fitBlocks(2, QKV_W10_SMEM))
 atomQkvW10K(const QkvW10Args p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && LF_ATOM80_S5_ARCH
   extern __shared__ __align__(16) uint8_t smem[];
@@ -1658,7 +1658,7 @@ atomAtt80_2H_K(const half* __restrict__ qg, const float* __restrict__ qBias,
                size_t q1, const half* __restrict__ pairLogitsH, half* __restrict__ out,
                int heads, float scale, int subsets, float outScale,
                const uint16_t* __restrict__ packedIds)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890) || (LF_ATOM80_ATT2H_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
   constexpr int D = 32, KEYS = 128, HALF_K = 64, LD = 32;

@@ -149,7 +149,7 @@ __device__ __forceinline__ uint32_t pack2q(float lo, float hi) {
 // memory, as the start kernel wrote it). The same expressions in the same order as the two kernels it replaces.
 template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false>
 __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__ QkvStParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, FAST64 = true, S5 = true, G306B = true, ACT16_IN = false;
@@ -581,7 +581,7 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
 //  FAST64: Hopper PDL + pre-PDL act/cond preload + REG_ACT + interleaved 2-pass LN + S5 sample-fastest 2.67x cond reuse)
 template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false, bool ACT16_OUT = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   static_assert(!FAST64 || !UP, "atomFfn90LnK FAST64 requires !UP");
@@ -1197,7 +1197,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 // as slots 1, 2, 3 are drained. Same arithmetic, the same rounding points and the same stores as the two kernels.
 template <bool ACT16_IN>
 __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant__ LnQParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;
@@ -1961,7 +1961,7 @@ static_assert(64 * 132 * 4 <= Ln2Lay::O_BARS && 2 * (Ln2Lay::SMEM + 1024) <= 233
 // f16 form's. The slots keep their places (a chunk's up tile in the slot's first 16 KiB, its down tile at WUP_B).
 template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT, bool E8 = false>
 __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ LnParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   constexpr bool S5 = true, FAST64 = true;
@@ -2407,7 +2407,7 @@ static_assert(2 * (Q2Lay::SMEM + 1024) <= 233472, "atomQkv90Ln2K shared memory")
 // atomQkvSt90Ln2K (fable 12-21, #545b / #545c; gemini #588 COND16/ACT16_OUT/SKIP16/E8): atomQkvSt90LnK at two blocks an SM
 template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant__ QkvStParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, ACT16_IN = false;
@@ -2754,7 +2754,7 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 // threads, 114,752 B as before. Same arithmetic, rounding points and stores as the two kernels.
 template <bool ACT16_IN, bool E8, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant__ LnQParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;

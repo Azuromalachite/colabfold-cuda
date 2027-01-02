@@ -2180,7 +2180,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
 
 #if !defined(LF_GINW90_MANY_TU)
 __global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict__ dst, int C, int N, int secPad = 0)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int dstRows = secPad > 0 ? (4 * secPad) : N;
   const size_t tot = (size_t)dstRows * C;
@@ -2202,7 +2202,7 @@ __global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict
 #endif
 
 __global__ void absMaxK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   unsigned m = 0u;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
@@ -2220,7 +2220,7 @@ __global__ void absMaxK(const half* __restrict__ w, size_t n, unsigned* __restri
 #endif
 
 __global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restrict__ dst, int C, int N, const unsigned* __restrict__ mxBits, bool bytes = false, int secPad = 0)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const float sc = scaleOf(mxBits);
   const int dstRows = secPad ? (4 * secPad) : N;
@@ -2259,7 +2259,7 @@ __global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restri
 // K_FULL x 16 KiB SWIZZLE_128B slabs + 1 x 8 KiB SWIZZLE_64B tail slab (40 KiB at C=320, 56 KiB at C=448),
 // plus [16][C] bias block (K_FULL x 2 KiB SWIZZLE_128B + 1 KiB SWIZZLE_64B) for 1-op cp.async.bulk loads.
 __global__ void packSwz40KK(const uint8_t* __restrict__ w8, uint8_t* __restrict__ w40k, int C, int NQ)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const size_t tot = (size_t)NQ * C;
   const int kFull = C >> 7;
@@ -2283,7 +2283,7 @@ __global__ void packSwz40KK(const uint8_t* __restrict__ w8, uint8_t* __restrict_
 #endif
 
 __global__ void packSwz40KBiasK(const uint8_t* __restrict__ w8b, uint8_t* __restrict__ w40kb, int C)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int tot = 16 * C;
   const int kFull = C >> 7;
@@ -2310,7 +2310,7 @@ __global__ void packSwz40KBiasK(const uint8_t* __restrict__ w8b, uint8_t* __rest
 // b=1 (n=128..255): 40 KiB (2x16K SW128 + 8K SW64)
 // b=2 (n=256..319): 20 KiB (2x8K SW128 + 4K SW64)
 __global__ void packSwzColWres320K(const uint8_t* __restrict__ w8, uint8_t* __restrict__ wOut)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   constexpr int C = 320, TOT = C * C;
   for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < TOT; idx += (int)(gridDim.x * blockDim.x)) {

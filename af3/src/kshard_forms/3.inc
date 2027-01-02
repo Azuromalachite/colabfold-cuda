@@ -213,3 +213,11 @@ template __global__ void triout80::triOutF16K80<float, 512, 8, 3, true, 1, 0>(__
 #if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
 template __global__ void tri90::goutTrans256SRK<0>(const __grid_constant__ tri90::GoutTParams);
 #endif
+template __global__ void msa8::fromHeadsOutK<32>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void msa8::fromHeadsOutK<8>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void opmin::in8K<false>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void opmin::in8K<true>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void tri90::gin256F16K<16>(const __grid_constant__ tri90::Q16Params);
+template __global__ void tri90::gin256F16K<8>(const __grid_constant__ tri90::Q16Params);
+template __global__ void tri90::gin256F16W128K<8, false>(const __grid_constant__ tri90::Q16Params);
+template __global__ void tri90::gin256F16W128K<8, true>(const __grid_constant__ tri90::Q16Params);

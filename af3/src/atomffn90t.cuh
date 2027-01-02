@@ -148,7 +148,7 @@ __device__ __forceinline__ uint2 selectU2(const uint2 (&a)[N], int c) {
 #endif
 template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false, bool UP = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
@@ -1035,7 +1035,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 // slice as two m64nNA products (channels 0-63 / 64-127 of W^T), stmatrix .trans back to [atom][channel], 80-atom tiles.
 template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false, bool S5 = false, bool C16 = false, bool HACC = false, bool OUT8 = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");

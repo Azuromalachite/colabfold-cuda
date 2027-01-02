@@ -65,7 +65,7 @@ __device__ __forceinline__ uint32_t packE4m3x4F(float4 v, float inv) {
 __global__ void packAtomQkv4WE8K(const half* __restrict__ wq, const half* __restrict__ wg,
                                  const half* __restrict__ wk, const half* __restrict__ wv,
                                  uint8_t* __restrict__ outW, half* __restrict__ outSc)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int bid = (int)blockIdx.x, lane = (int)threadIdx.x;
   const int sl = bid >> 7, n = bid & 127;
@@ -91,7 +91,7 @@ __global__ void packAtomQkv4WE8K(const half* __restrict__ wq, const half* __rest
 // For val channels (sl >= hasTr2 && n >= 64), folds H_INV into outSc so h = silu(g)*v is pre-scaled for E4M3.
 __global__ void packAtomFfnWUpE8K(const half* __restrict__ wao, const half* __restrict__ wup,
                                   uint8_t* __restrict__ outW, half* __restrict__ outSc, int H, int hasTr2)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int bid = (int)blockIdx.x, lane = (int)threadIdx.x;
   const int sl = bid >> 7, n = bid & 127;
@@ -128,7 +128,7 @@ __global__ void packAtomFfnWUpE8K(const half* __restrict__ wao, const half* __re
 // (matching zero-shuffle stmatrix.m8n8.x4.trans of [g, g+8] E4M3 pairs into sH SWIZZLE_64B).
 __global__ void packAtomFfnWDnE8K(const half* __restrict__ wdn, uint8_t* __restrict__ outW,
                                   float* __restrict__ outSc, int H)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int j = (int)blockIdx.x, lane = (int)threadIdx.x;
   const int nChunks = H >> 6;
@@ -244,7 +244,7 @@ struct QkvE8Lay64 {
 
 template <bool PRE_NORMED, bool FULL, bool S5, bool C16, bool OUT8 = false>
 __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__ QkvLnE8Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   static_assert(!S5 || !PRE_NORMED, "atomQkv90LnE8K S5 requires !PRE_NORMED");
@@ -538,7 +538,7 @@ template <bool HAS_TR2, bool C16> struct FfnE8Lay64 {
 
 template <bool HAS_TR2, bool FULL, bool S5, bool C16>
 __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__ LnE8Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   static_assert(!C16 || S5, "atomFfn90LnE8K C16 requires S5");

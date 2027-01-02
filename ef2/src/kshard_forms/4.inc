@@ -79,3 +79,26 @@ template __global__ void upsw90::upSwigluF16ZeroYK<768, true, true, 0, 3, 256>(c
 template __global__ void tri90::transIn90SRK<0, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90SRK<0, true>(const __grid_constant__ tri90::TParams);
 #endif
+template __global__ void diffattn80::diffAttn48K<1, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<1, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<1, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, true, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, true, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, true, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void flash80v2::flashGrid80_64x2K<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
+template __global__ void gp12::gridInP16K<false, false, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, unsigned char*, unsigned char*, int, int, int, int, bool, __half const*, __half*, int, int, bool, float, unsigned int*, float const*, bool);
+template __global__ void gp12::gridInP16K<true, true, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, unsigned char*, unsigned char*, int, int, int, int, bool, __half const*, __half*, int, int, bool, float, unsigned int*, float const*, bool);
+template __global__ void gp12::gridInP16K<true, true, true>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, unsigned char*, unsigned char*, int, int, int, int, bool, __half const*, __half*, int, int, bool, float, unsigned int*, float const*, bool);
+template __global__ void gp12::gridInPK<false, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void gp12::gridInPK<false, true>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void gp12::gridInPK<true, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void gp12::gridInPK<true, true>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void trans128_80::trans128I8K<__nv_bfloat16>(__nv_bfloat16*, float const*, float const*, unsigned char const*, unsigned long, int);
+template __global__ void trans128_80::trans128I8K<float>(float*, float const*, float const*, unsigned char const*, unsigned long, int);
+template __global__ void triout80::packF16K<256>(__half const*, __half*);
+template __global__ void triout80::packI8K<256>(__half const*, unsigned char*);
+template __global__ void triout80::triOutI8K80<__nv_bfloat16, 256, false, 3, 0>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half const*, __nv_bfloat16*, int, int, RectMap, int);
+template __global__ void triout80::triOutI8K80<__nv_bfloat16, 256, true, 3, 0>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half const*, __nv_bfloat16*, int, int, RectMap, int);

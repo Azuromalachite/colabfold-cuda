@@ -30,3 +30,7 @@ template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, true, tru
 template __global__ void tri90::triIn90W8K<false, tri90::Params, false, true, false>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90W8K<false, tri90::Params, true, true, false>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90W8K<true, tri90::Params, false, true, false>(const __grid_constant__ tri90::Params);
+template __global__ void triout80::packF16K<256>(__half const*, __half*);
+template __global__ void triout80::packI8K<256>(__half const*, unsigned char*);
+template __global__ void triout80::triOutI8K80<__nv_bfloat16, 256, false, 3, 0>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half const*, __nv_bfloat16*, int, int, RectMap, int);
+template __global__ void triout80::triOutI8K80<__nv_bfloat16, 256, true, 3, 0>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half const*, __nv_bfloat16*, int, int, RectMap, int);

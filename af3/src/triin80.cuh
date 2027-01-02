@@ -186,7 +186,7 @@ __device__ __forceinline__ float2 ti80_ld2f(const PT* p) {
 template <int C>
 __global__ void packTriIn80I8K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
                                const half* __restrict__ Wgl, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   static_assert(supportedC(C), "wide C in {320, 384, 448, 512}");
   constexpr int NAB64 = C / 16;
@@ -235,7 +235,7 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
                    const uint8_t* __restrict__ packedW,
                    __nv_bfloat16* __restrict__ a, __nv_bfloat16* __restrict__ b,
                    half* __restrict__ t2, int n, int np, size_t cs, int liveAb64)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   static_assert(supportedC(C), "wide C in {320, 384, 448, 512}");

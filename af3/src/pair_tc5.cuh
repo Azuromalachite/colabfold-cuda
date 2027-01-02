@@ -72,7 +72,7 @@ inline int f16WeightDropBits(int catBit) {
 }
 template <bool Perm32 = false>
 __global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N, int dropBits = 0)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (unsigned)K * (unsigned)N) return;
@@ -83,7 +83,7 @@ __global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K,
 #else
 ;
 #endif
-#if LF_OWN(0) && defined(LF_DIFFUSION_TU_SPLIT) && !LF_KSHARD_EXPLICIT      // (else its list names it, kshard_forms)
+#if LF_OWN(1) && defined(LF_DIFFUSION_TU_SPLIT) && !LF_KSHARD_EXPLICIT      // (else its list names it, kshard_forms)
 template __global__ void kMajorK<true>(const half* __restrict__, half* __restrict__, int, int, int);
 #endif
 template <bool Perm32 = false>
@@ -209,7 +209,7 @@ __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUten
     const __grid_constant__ CUtensorMap mapK, const __grid_constant__ CUtensorMap mapV, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ WqT, int n, int a0, int A, int wa0, bool tr, const half* __restrict__ WbT,
     half* __restrict__ bias, int heads, int stride, bool swap, const float* __restrict__ qb, bool qkvg)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   extern __shared__ __align__(1024) unsigned char sm[];
@@ -484,7 +484,7 @@ struct Lay { static constexpr uint32_t A = 0, WP = 65536, WG = WP + 65536, WL = 
 __global__ void __launch_bounds__(320, 1) triInTc(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CUtensorMap mapT,
     const float* __restrict__ mask, const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ WpT,
     const half* __restrict__ WgT, const half* __restrict__ WlT, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int n, int np, size_t cs, bool T)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   using L = tri::Lay;
@@ -699,7 +699,7 @@ struct Lay { static constexpr uint32_t A = 0, W = 65536, WSTAGE = 49152, H = W +
 // Like kMajor, read the pre-existing weight on an uncaptured stream and
 // finish the copy before publishing it. No host transfers or graph nodes.
 __global__ void coldChunksK(const half* w, half* d, bool up)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   const int e = blockIdx.x * blockDim.x + threadIdx.x;
@@ -786,7 +786,7 @@ template <int CL>
 __global__ void __launch_bounds__(448, 1) transTc(const __grid_constant__ CUtensorMap mapX, const __grid_constant__ CUtensorMap mapW1,
     const __grid_constant__ CUtensorMap mapW2, const __grid_constant__ CUtensorMap mapW1s, const __grid_constant__ CUtensorMap mapW2s, __nv_bfloat16* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     size_t rows)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   using namespace trs;
@@ -1060,7 +1060,7 @@ inline bool transTcRun(bool, float*, size_t rows, int Cin, int I, const float*, 
 namespace gout { struct Lay { static constexpr uint32_t A = 0, P = 65536, W = 131072, OB = W + 32768, BAR = OB + 512, BYTES = BAR + 256; }; }
 __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUtensorMap mapG, const __grid_constant__ CUtensorMap mapP,
     const half* __restrict__ WoT, const float* __restrict__ ob, int n, int a0, int A)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   using L = gout::Lay;
@@ -1249,7 +1249,7 @@ __device__ __forceinline__ void lnSync() { asm volatile("barrier.cta.sync 3, 128
 __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUtensorMap mapProd, const __grid_constant__ CUtensorMap mapT2,
     const __grid_constant__ CUtensorMap mapP, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const half* __restrict__ WoT,
     const float* __restrict__ ob, int L, int Lp)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   using T = tout::Lay;

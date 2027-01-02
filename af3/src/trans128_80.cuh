@@ -235,7 +235,7 @@ template <> __device__ __forceinline__ float4 t128_ld4<float>(const float* p, si
 // Pack W1 [128, 2*I] (cols 0..I-1 = W1a gate, cols I..2*I-1 = W1b value) into interleaved [nt=0..3][Wa 8, Wb 8][128 k]
 // stages (2 stages per NC=64 macro-chunk) with per-column invWa (with 0.5x folded in) and invWb appended.
 __global__ void packW1K(const half* __restrict__ W1, unsigned char* __restrict__ out, int I)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if LF_TRANS128_I8_DEV
   const int gCol = (int)blockIdx.x;
@@ -276,7 +276,7 @@ __global__ void packW1K(const half* __restrict__ W1, unsigned char* __restrict__
 // columns (contiguous 8-col direct uint4 epilogue) and kperm32 on K (direct m16n8k32 A-fragment packing),
 // plus a 512 B per-column invW2[128] tail.
 __global__ void packW2K(const half* __restrict__ W2, unsigned char* __restrict__ out, int I)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if LF_TRANS128_I8_DEV
   const int cPhys = (int)blockIdx.x;
@@ -325,7 +325,7 @@ template <class PT>
 __global__ void __launch_bounds__(256, 2)
 trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
             const unsigned char* __restrict__ Wq, size_t rows, int I)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if LF_TRANS128_I8_DEV
   extern __shared__ __align__(16) unsigned char smem[];

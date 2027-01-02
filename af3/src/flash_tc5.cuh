@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
     , const uint32_t* __restrict__ spBuf = nullptr, int spRowBase = 0
 #endif
     )
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   using L = Lay<R>;
@@ -797,7 +797,7 @@ constexpr int WARPS = 4 * R + 3;   // 4R softmax, the S products, the PV product
 }  // namespace th
 // V^T [row][W][NK] f16 from qkvg's v ([row][pos][4W] at 2W): a block 64 keys x 64 dims of one row through shared memory
 __global__ void __launch_bounds__(256) vtHK(const half* __restrict__ qkvg, half* __restrict__ vt, int n, int NK, int W)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   __shared__ half t[64][66];
   const size_t r = blockIdx.z; const int k0 = blockIdx.x * 64, d0 = blockIdx.y * 64;
@@ -819,7 +819,7 @@ __global__ void __launch_bounds__(256) vtHK(const half* __restrict__ qkvg, half*
 __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_constant__ CUtensorMap mapB, const __grid_constant__ CUtensorMap mapK,
     const __grid_constant__ CUtensorMap mapV, const half* __restrict__ qkvg, half* __restrict__ out, int n, int heads, int rows,
     float scale, const float* __restrict__ qBias)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC5A
   using namespace th;
@@ -1106,7 +1106,7 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
 
 // whether this binary carries sm_100a code for the device it runs on (asked once, of the device)
 __global__ void probeK(int* o)
-#if LF_OWN(0)
+#if LF_OWN(1)
 { *o = LF_TC5A; }
 #else
 ;

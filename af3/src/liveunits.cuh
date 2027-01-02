@@ -37,7 +37,7 @@ inline double eps(bool f32) { return f32 ? -1. : lfmath::allowApprox() ? 1e-5 : 
 // of 1e-20 and 1e-37, whose squares are zero in float
 __global__ void unitEnergyK(const float* __restrict__ W1, const float* __restrict__ gamma, const float* __restrict__ beta, int C, int I,
                             double* __restrict__ h)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= I) return;
@@ -58,7 +58,7 @@ __global__ void unitEnergyK(const float* __restrict__ W1, const float* __restric
 #endif
 // tot[c]: the energy the I units write to output channel c through W2 [I][C]
 __global__ void channelEnergyK(const float* __restrict__ W2, const double* __restrict__ h, int C, int I, double* __restrict__ tot)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
@@ -72,7 +72,7 @@ __global__ void channelEnergyK(const float* __restrict__ W2, const double* __res
 // share[i]: the largest share of an output channel's energy unit i carries
 __global__ void unitShareK(const float* __restrict__ W2, const double* __restrict__ h, const double* __restrict__ tot, int C, int I,
                            double* __restrict__ share)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= I) return;
@@ -94,7 +94,7 @@ inline int liveCount(const double* share, std::vector<int>& order, double eps) {
 // the units `keep` names, gathered: W1's columns [C][2 I] -> [C][2 K], W2's rows [I][C] -> [K][C]
 __global__ void gatherUnitsK(const float* __restrict__ W1, const float* __restrict__ W2, const int* __restrict__ keep, int C, int I, int K,
                              float* __restrict__ o1, float* __restrict__ o2)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < (size_t)3 * C * K; t += (size_t)gridDim.x * blockDim.x) {
     if (t < (size_t)2 * C * K) {
@@ -198,7 +198,7 @@ inline void compactTransitions(int seg, bool f32, bool fine256) {
 // through the centre scale
 __global__ void planeEnergyK(const float* __restrict__ Wp, const float* __restrict__ gamma, const float* __restrict__ beta,
                              const float* __restrict__ center, int C, double* __restrict__ p, double* __restrict__ e)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= C) return;
@@ -214,7 +214,7 @@ __global__ void planeEnergyK(const float* __restrict__ Wp, const float* __restri
 #endif
 // the projection's (or its gate's) columns [C][2 C] in the new order; a stand-in's and an unused plane's zero
 __global__ void orderColumnsK(const float* __restrict__ W, const int* __restrict__ from, int C, float* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < (size_t)2 * C * C; t += (size_t)gridDim.x * blockDim.x) {
     const int j = (int)(t % (2 * C)), s = from[j >> 1];
@@ -229,7 +229,7 @@ __global__ void orderColumnsK(const float* __restrict__ W, const int* __restrict
 __global__ void orderRowsK(const float* __restrict__ gamma, const float* __restrict__ beta, const float* __restrict__ Wo,
                            const int* __restrict__ from, const int* __restrict__ gone, int nGone, int live, int nU, int nV, int C,
                            float* __restrict__ oGamma, float* __restrict__ oBeta, float* __restrict__ oW)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < C * C; t += gridDim.x * blockDim.x) {
     const int k = t / C, c = t % C;
@@ -252,7 +252,7 @@ __global__ void orderRowsK(const float* __restrict__ gamma, const float* __restr
 // `e` as the centre norm leaves them (it makes the C planes of a pair share C), and the constant its offset puts in the channel
 __global__ void updateSizeK(const float* __restrict__ Wo, const double* __restrict__ e, const double* __restrict__ p, const float* __restrict__ beta,
                             int C, double* __restrict__ size)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;

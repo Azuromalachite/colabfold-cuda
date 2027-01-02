@@ -180,7 +180,7 @@ __device__ __forceinline__ void ti128_wht64_warp4(float (&v)[4], int lane) {
 template <bool USE_HAD64>
 __global__ void packTriIn128I8K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
                                 const half* __restrict__ Wgl, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int bidx = (int)blockIdx.x;  // 0 .. 639
   const int k    = (int)threadIdx.x; // 0 .. 127
@@ -246,7 +246,7 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
                   const uint8_t* __restrict__ packedW,
                   __nv_bfloat16* __restrict__ a, __nv_bfloat16* __restrict__ b,
                   half* __restrict__ t2, int n, int np, size_t cs, int liveAb64)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr size_t EPI_BASE = 16384;

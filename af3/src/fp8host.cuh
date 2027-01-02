@@ -14,7 +14,7 @@ inline unsigned* pvHaccAcquire();   // defined in pairtrack.cuh right after flas
 #endif
 struct E4 { const F8* wt = nullptr; float inv = 1.f; };   // (not "W": the weight accessor W(name) is called below)
 __global__ void f8aAbsMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   unsigned m = 0u;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
@@ -32,7 +32,7 @@ __global__ void f8aAbsMaxHalfK(const half* __restrict__ w, size_t n, unsigned* _
 #endif
 // an f16 [in][out] weight -> e4m3 [out][in] (K-contiguous) at scale s
 __global__ void f8aToF8TK(const half* __restrict__ w, F8* __restrict__ wt, int in, int out, float s)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)in * out) return;
@@ -44,7 +44,7 @@ __global__ void f8aToF8TK(const half* __restrict__ w, F8* __restrict__ wt, int i
 #endif
 // tileTriIn's f16 tiles at 16 columns ([tile][k][16]) -> e4m3 [tile][16 n][C k] at scale s (5 C C entries)
 __global__ void f8aTriTilesK(const half* __restrict__ wt, F8* __restrict__ out, int C, float s)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)5 * C * C) return;

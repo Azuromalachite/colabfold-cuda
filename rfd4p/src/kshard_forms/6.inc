@@ -2,16 +2,6 @@
 template __global__ void concatIntoK<__half, false>(ConcatSpec<__half>, __half*);
 template __global__ void concatIntoK<__half, true>(ConcatSpec<__half>, __half*);
 template __global__ void concatIntoK<float, false>(ConcatSpec<float>, float*);
-template __global__ void diffattn80::diffAttn48K<1, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<1, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<1, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, true, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, true, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, true, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void flash80v2::flashGrid80_64x2K<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
 template __global__ void flash8Tail96<false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long);
 template __global__ void flash8Tail96<true>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long);
 template __global__ void flashGrid2R64K<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
@@ -108,10 +98,6 @@ template __global__ void rfd4p::rmsNormRegK<8, true, float>(float const*, float*
 template __global__ void rfd4p::swiGluSecondK<__half>(__half const*, __half*, unsigned long, int);
 template __global__ void rfd4p::swiGluSecondK<float>(float const*, float*, unsigned long, int);
 template __global__ void rfd4p::widenK<__half>(__half const*, float*, unsigned long);
-template __global__ void tc5a::flashTc<2, false>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
-template __global__ void tc5a::flashTc<2, true>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
-template __global__ void tc5a::flashTc<3, false>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
-template __global__ void tc5a::flashTc<3, true>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
 template __global__ void tk90::r400::tok90R400_128ctaK<false>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::r400::tok90R400_128ctaK<true>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90Single1K<4, 2, false, false>(const __grid_constant__ tk90::Params);

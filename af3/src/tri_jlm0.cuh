@@ -60,7 +60,7 @@ inline size_t scratchBytes(int np, int C) {
 __global__ void __launch_bounds__(256)
 jlM0Step1OutK(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
               unsigned* __restrict__ nfOut, int np, int ms)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = (int)blockIdx.y;
   const int j = (int)blockIdx.x * 256 + (int)threadIdx.x;
@@ -90,7 +90,7 @@ jlM0Step1OutK(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
 __global__ void __launch_bounds__(256)
 jlM0Step1InK(const __nv_bfloat16* __restrict__ A, float* __restrict__ uOut,
              unsigned* __restrict__ nfOut, int np, int ms)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = (int)blockIdx.y;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -129,7 +129,7 @@ jlM0Step1InK(const __nv_bfloat16* __restrict__ A, float* __restrict__ uOut,
 __global__ void __launch_bounds__(256)
 jlM0Step2OutK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn,
               float* __restrict__ eOut, unsigned* __restrict__ nfOut, int np, int ms)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = (int)blockIdx.x;
   const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -177,7 +177,7 @@ jlM0Step2OutK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn
 __global__ void __launch_bounds__(256)
 jlM0Step2InK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn,
              float* __restrict__ eOut, unsigned* __restrict__ nfOut, int np, int ms)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = (int)blockIdx.x;
   const int tid = (int)threadIdx.x;
@@ -225,7 +225,7 @@ jlM0Step2InK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn,
 __global__ void __launch_bounds__(128)
 jlM0MarkCumK(const float* __restrict__ eIn, unsigned* __restrict__ nfInOut,
              uint8_t* __restrict__ deadOut, int C, float eps2)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   __shared__ float smE[128];
   __shared__ int smIdx[128];

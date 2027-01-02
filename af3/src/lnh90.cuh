@@ -20,7 +20,7 @@ struct Params {
 
 template <bool OUT16 = false>
 __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_GIN90
   using namespace tr90;
@@ -503,7 +503,7 @@ struct ParamsH8 {
 
 template <bool TMA_OUT>
 __global__ void __launch_bounds__(NTHR, 1) lnh90H8K(const __grid_constant__ ParamsH8 p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_GIN90
   using namespace tr90;

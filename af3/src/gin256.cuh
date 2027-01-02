@@ -510,7 +510,7 @@ __device__ inline int gridByteColumn(int c, int nq) {
   return value ? c : (c & ~15) + 2 * (c & 6) + ((c & 8) >> 2) + (c & 1);
 }
 __global__ void packGridBytesK(const half* w, uint8_t* out, float scale, int nq)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = blockIdx.x, k = threadIdx.x;
   const int src = gridByteColumn(c, nq);
@@ -522,7 +522,7 @@ __global__ void packGridBytesK(const half* w, uint8_t* out, float scale, int nq)
 #endif
 #if LF_BILINEAR_QK_D32_8 != 0
 __global__ void packGridBytesQk32K(const half* w, uint8_t* out, float scale)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int c = blockIdx.x, k = threadIdx.x;
   int src0;
@@ -635,7 +635,7 @@ static_assert(W128_SMEM <= 232448, "gin256F16W128 shared memory");
 
 template <int NB>
 __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q16Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -881,7 +881,7 @@ template <int NB128, bool BY = false, bool QK32 = false>
 template <int NB128, bool BY = false>
 #endif
 __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant__ Q16Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
 #if LF_BILINEAR_QK_D32 == 0
@@ -1208,7 +1208,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
 #else
 ;
 #endif
-#if LF_BILINEAR_QK_D32 != 0 && LF_OWN(0) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1
+#if LF_BILINEAR_QK_D32 != 0 && LF_OWN(3) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1
 // (opt-in, so no list in kshard_forms names it)
 template __global__ void gin256F16W128K<6, false, true>(const __grid_constant__ Q16Params);
 #endif

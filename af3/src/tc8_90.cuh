@@ -108,7 +108,7 @@ TC8_DEVI void mma208(float (&d)[104], uint64_t da, uint64_t db) {
 #endif
 
 __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -224,7 +224,7 @@ static_assert(SMEM528 <= 232448, "tc8::contract528K shared memory");
 
 template <int NKT128, bool HAS32>
 __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ Params528 p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -386,7 +386,7 @@ constexpr int SMEM544N = B_ALLN + ST544 * AT128_6 + 3 * CBN + 16 * 8 + 1024;
 static_assert(SMEM544N <= 232448 && (BT128_N % 1024) == 0 && (CBN % 128) == 0, "tc8::contract544NK shared memory");
 
 __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ Params544N p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -654,7 +654,7 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
 
 template <bool OUT8>
 __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constant__ Params400_1 p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -788,7 +788,7 @@ TC8_DEVI void m208e1(float (&d)[104], uint64_t da, uint64_t db) {
 }
 #endif
 __global__ void __launch_bounds__(384, 1) contractPP8K(const __grid_constant__ ParamsPP8 p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1138,7 +1138,7 @@ TC8_DEVI void unit16(const Params& p, uint32_t a0, uint32_t bw, uint32_t bw4, ui
 #endif
 
 __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -1334,7 +1334,7 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
 #endif
 template <int KT = 5>
 __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ ParamsR p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];

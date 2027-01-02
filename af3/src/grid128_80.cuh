@@ -167,7 +167,7 @@ __device__ __forceinline__ uint32_t gr128_f2ToU32(float a, float b) {
 __global__ void packGrid128InI8K(const half* __restrict__ Wq, const half* __restrict__ Wk,
                                  const half* __restrict__ Wv, const half* __restrict__ Wg,
                                  const half* __restrict__ Wb, int heads, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
@@ -217,7 +217,7 @@ __global__ void packGrid128InI8K(const half* __restrict__ Wq, const half* __rest
 
 // Pack Wout(128,128) row-major -> [4][4][32][32] sw32/perm32 int8 (16 KB) + wScale[128] f32.
 __global__ void packGrid128OutI8K(const half* __restrict__ Wout, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
@@ -363,7 +363,7 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                const float* __restrict__ gateBias, half* __restrict__ qkvgOut, half* __restrict__ bias,
                int n, int stride, int heads, bool swapBias,
                size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int LDO = 36;
@@ -607,7 +607,7 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                 const float* __restrict__ gateBias, half* __restrict__ qkvgOut, half* __restrict__ bias,
                 int n, int stride, int heads, bool swapBias,
                 size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
@@ -874,7 +874,7 @@ gridIn128FixupK(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                 int n, int stride, int heads, bool swapBias,
                 size_t q0, size_t count, size_t w0, size_t w1,
                 const unsigned* __restrict__ ovf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   if (!ovf || *ovf == 0u) return;
@@ -970,7 +970,7 @@ __global__ void __launch_bounds__(128, 4)
 gridOut128I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ packedW,
               const float* __restrict__ ob, PT* __restrict__ pair,
               int n, size_t q0, size_t rows)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];

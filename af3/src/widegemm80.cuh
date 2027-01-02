@@ -62,7 +62,7 @@ template <int C, class PT>
 __global__ void __launch_bounds__(256, 4)
 lnRowsVecK(const PT* __restrict__ x, half* __restrict__ out, size_t rows,
            const float* __restrict__ sc, const float* __restrict__ of)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   if constexpr (std::is_same_v<PT, __nv_bfloat16>) return;
@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(256, 4)
 lnPlaneRectK(const PT* __restrict__ pair, half* __restrict__ out, int n, int np,
              const float* __restrict__ sc, const float* __restrict__ of,
              size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   if constexpr (std::is_same_v<PT, __nv_bfloat16>) return;
@@ -226,7 +226,7 @@ lnPlaneRectK(const PT* __restrict__ pair, half* __restrict__ out, int n, int np,
 //   seg 3 (cl 96..127):W1b[:, t*64 + 32..63]
 __global__ void __launch_bounds__(256)
 packTransUpW1K(const half* __restrict__ W1, int C, int I, half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int nT = I >> 6;
@@ -382,7 +382,7 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
 // Pack exact FP16 row-major W [K, N] into [nT][K][128] tiles (zero-padded past N) for 2x-rate H16 GEMMs.
 __global__ void __launch_bounds__(256)
 packRowMajorH16K(const half* __restrict__ W, int K, int N, half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int nT = (N + 127) >> 7;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -483,7 +483,7 @@ __device__ __forceinline__ void h16MainLoop(const half* __restrict__ X, const ha
 __global__ void __launch_bounds__(128)
 transDownGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, __nv_bfloat16* __restrict__ dst,
                  size_t rows, int I, int C, unsigned* pvOvf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   (void)X; (void)Wd; (void)dst; (void)rows; (void)I; (void)C; (void)pvOvf;
@@ -550,7 +550,7 @@ transDownGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, __nv_b
 __global__ void __launch_bounds__(128)
 gridInGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, half* __restrict__ Y,
               size_t rows, int K, int N, unsigned* pvOvf)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   (void)X; (void)Wd; (void)Y; (void)rows; (void)K; (void)N; (void)pvOvf;
@@ -606,7 +606,7 @@ gridInGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, half* __r
 __global__ void __launch_bounds__(256)
 packBlockedGemmK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
                  int C, half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int nAb1 = C >> 6, nT2 = (C + 127) >> 7, nT = 2 * nAb1 + nT2;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

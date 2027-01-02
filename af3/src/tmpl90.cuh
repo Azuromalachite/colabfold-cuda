@@ -41,7 +41,7 @@ __global__ void __launch_bounds__(256, 2)
 entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ gamma, const float* __restrict__ beta,
              const half* __restrict__ wKM, const float* __restrict__ row, const float* __restrict__ col,
              void* __restrict__ out, int n, int tiles)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TR90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -240,7 +240,7 @@ __global__ void __launch_bounds__(256, 2)
 exitProj64K(const InT* __restrict__ in, const float* __restrict__ scale, const float* __restrict__ offset,
             const half* __restrict__ wKM, __nv_bfloat16* __restrict__ pair, size_t pairs,
             float repeat, float divisor, int tiles)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TR90
   extern __shared__ __align__(1024) uint8_t smem[];

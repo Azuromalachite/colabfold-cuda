@@ -149,7 +149,7 @@ rhoProbeI4K(const __nv_bfloat16* __restrict__ srcA,
             const __nv_bfloat16* __restrict__ srcB,
             uint8_t* __restrict__ useI8,
             int outgoing, int np, int C, float rhoThr)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int tid = (int)threadIdx.x;
   const int warp = tid >> 5;   // 0..7
@@ -227,7 +227,7 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
                 , const uint8_t* __restrict__ deadCh = nullptr
 #endif
                 )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if (skipIf && skipIf[0]) {
@@ -376,7 +376,7 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
                , const uint8_t* __restrict__ deadCh = nullptr
 #endif
                )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if (skipIf && skipIf[0]) {
@@ -541,7 +541,7 @@ __global__ void __launch_bounds__(256)
 scaleNormReduceI4K(const float* __restrict__ sA, const float* __restrict__ sB,
                    float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC, float alpha,
                    const uint8_t* __restrict__ skipIf = nullptr)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   if (skipIf && skipIf[0]) {
     return;
@@ -603,7 +603,7 @@ __global__ void __launch_bounds__(256)
 scaleNormMarkI4K(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
                  uint8_t* __restrict__ deadCh, int C, float thr,
                  const uint8_t* __restrict__ skipIf = nullptr)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   if (skipIf && skipIf[0]) {
     return;
@@ -645,7 +645,7 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
 #endif
                          , const uint8_t* __restrict__ skipIf = nullptr
                          )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if (skipIf && skipIf[0]) {

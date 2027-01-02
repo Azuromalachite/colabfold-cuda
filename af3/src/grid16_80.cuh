@@ -346,7 +346,7 @@ template <int C>
 __global__ void packGridIn16_80K(const half* __restrict__ Wq, const half* __restrict__ Wk,
                                  const half* __restrict__ Wv, const half* __restrict__ Wg,
                                  const half* __restrict__ Wb, int Wd, int heads, half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_ON_SM90A) LF_TRAP      // (eligibleCard(): cc 80..89 or cc 100, never cc 90)
   static_assert(supportedC(C), "wide C in {256, 320, 384, 448, 512}");

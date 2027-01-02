@@ -54,7 +54,7 @@ struct Qkv2Lay64 {
 
 template <bool PRE_NORMED, bool FULL, bool S5, bool C16, bool OUT8 = false>
 __global__ void __launch_bounds__(512, 2) atomQkv90Ln2K(const __grid_constant__ QkvLnParams p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   static_assert(!S5 || !PRE_NORMED, "atomQkv90Ln2K S5 requires !PRE_NORMED");

@@ -479,7 +479,7 @@ TMPL64_DEVI void runQkvgBiasFromFa(const uint32_t (&fa)[KS][4], uint8_t* sY0, ui
 // ============================================================================
 // Pack [64, 64] (in, out) -> K-major [64 out][64 in]
 __global__ void packKMajor64K(const half* __restrict__ src, half* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 64 * 64) return;
@@ -492,7 +492,7 @@ __global__ void packKMajor64K(const half* __restrict__ src, half* __restrict__ d
 // Pack TriIn Wp[64, 128] + Wgate[64, 128] (interleaved 2c / 2c+1) -> K-major [256][64]:
 //   [0..63] = Wp even (a), [64..127] = Wg even (ga), [128..191] = Wp odd (b), [192..255] = Wg odd (gb)
 __global__ void packTriPg64K(const half* __restrict__ wp, const half* __restrict__ wg, half* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 256 * 64) return;
@@ -507,7 +507,7 @@ __global__ void packTriPg64K(const half* __restrict__ wp, const half* __restrict
 // Pack Q, K, V, G (Q, K, G are (out, in) [64, 64]; V is (in, out) [64, 64]) -> K-major [256][64]
 __global__ void packQkvg64K(const half* __restrict__ wq, const half* __restrict__ wk,
                             const half* __restrict__ wv, const half* __restrict__ wg, half* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 256 * 64) return;
@@ -523,7 +523,7 @@ __global__ void packQkvg64K(const half* __restrict__ wq, const half* __restrict_
 #endif
 // Pack pairBiasProjection [64, 4] (in, out) -> K-major [8][64] (rows 4..7 zero)
 __global__ void packBias64K(const half* __restrict__ wb, half* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 8 * 64) return;
@@ -536,7 +536,7 @@ __global__ void packBias64K(const half* __restrict__ wb, half* __restrict__ dst)
 // Pack transition1 [64, 256] (in, [a0..127 | b0..127]) -> K-major [256][64]:
 //   [0..63]=a[0..63], [64..127]=b[0..63], [128..191]=a[64..127], [192..255]=b[64..127]
 __global__ void packTransW1_64K(const half* __restrict__ w1, half* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 256 * 64) return;
@@ -551,7 +551,7 @@ __global__ void packTransW1_64K(const half* __restrict__ w1, half* __restrict__ 
 // Pack transition2 [128, 64] (in, out) -> two K-major BF16 slabs [2][64 out][64 k]:
 //   slab 0: k = 0..63, slab 1: k = 64..127 (BF16 matches m64n64k16.f32.bf16.bf16 -> overflow-free!)
 __global__ void packTransW2_64K(const half* __restrict__ w2, __nv_bfloat16* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 2 * 64 * 64) return;
@@ -584,7 +584,7 @@ struct Gin64Lay {
 
 template <int R, int NST, bool TR, bool SWAP>
 __global__ void __launch_bounds__(R * 128, 1) gin64K(const __grid_constant__ Gin64Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TMPL64
   using L = Gin64Lay<R, NST>;
@@ -680,7 +680,7 @@ struct Tin64Lay {
 
 template <int R, int NST, bool TRANSPOSE>
 __global__ void __launch_bounds__(R * 128, 1) tin64K(const __grid_constant__ Tin64Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TMPL64
   using L = Tin64Lay<R, NST>;
@@ -835,7 +835,7 @@ struct ToutgTin64Lay {
 
 template <int R, int NST>
 __global__ void __launch_bounds__(R * 128, 1) toutgTin64K(const __grid_constant__ ToutgTin64Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TMPL64
   using L = ToutgTin64Lay<R, NST>;
@@ -1050,7 +1050,7 @@ struct ToutGin64Lay {
 
 template <int R, int NST>
 __global__ void __launch_bounds__(R * 128, 1) toutGin64K(const __grid_constant__ ToutGin64Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TMPL64
   using L = ToutGin64Lay<R, NST>;
@@ -1214,7 +1214,7 @@ struct GoutgGin64Lay {
 
 template <int R, int NST, bool SWAP>
 __global__ void __launch_bounds__(R * 128, 1) goutgGin64K(const __grid_constant__ GoutgGin64Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TMPL64
   using L = GoutgGin64Lay<R, NST>;
@@ -1355,7 +1355,7 @@ struct GoutTrans64Lay {
 
 template <int R, int NST, bool TR_GATH>
 __global__ void __launch_bounds__(R * 128, 1) goutTrans64K(const __grid_constant__ GoutTrans64Params p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_TMPL64
   using L = GoutTrans64Lay<R, NST>;

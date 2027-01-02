@@ -36,3 +36,13 @@ template __global__ void flashGridHalf<64, 4, false, 64, false, 1, false, false>
 template __global__ void flashGridHalf<64, 4, false, 64, true, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<64, 4, true, 64, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<64, 4, true, 64, true, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
+template __global__ void diffattn80::diffAttn48K<1, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<1, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<1, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, true, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, true, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void diffattn80::diffAttn48K<2, true, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
+template __global__ void flash80v2::flashGrid80_64x2K<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);

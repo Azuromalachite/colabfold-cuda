@@ -64,3 +64,14 @@ template __global__ void tr90::trans90K<0, false>(const __grid_constant__ tr90::
 template __global__ void tr90::trans90K<0, true>(const __grid_constant__ tr90::Params);
 template __global__ void tr90::trans90K<1, false>(const __grid_constant__ tr90::Params);
 template __global__ void tr90::trans90K<2, false>(const __grid_constant__ tr90::Params);
+template __global__ void flash80v2::flashGrid80_64x2K<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
+template __global__ void flash80v2::flashGrid80_64x2K<__nv_bfloat16>(__half const*, __half const*, int, __nv_bfloat16*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
+template __global__ void gp12::gridInP16K<false, false, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, unsigned char*, unsigned char*, int, int, int, int, bool, __half const*, __half*, int, int, bool, float, unsigned int*, float const*, bool);
+template __global__ void gp12::gridInP16K<true, true, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, unsigned char*, unsigned char*, int, int, int, int, bool, __half const*, __half*, int, int, bool, float, unsigned int*, float const*, bool);
+template __global__ void gp12::gridInP16K<true, true, true>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, unsigned char*, unsigned char*, int, int, int, int, bool, __half const*, __half*, int, int, bool, float, unsigned int*, float const*, bool);
+template __global__ void gp12::gridInPK<false, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void gp12::gridInPK<false, true>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void gp12::gridInPK<true, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void gp12::gridInPK<true, true>(__nv_bfloat16 const*, float const*, float const*, __half const*, unsigned char*, unsigned char*, unsigned char*, int, int, int, bool, __half const*, __half*, int, int, bool, float);
+template __global__ void trans128_80::trans128I8K<__nv_bfloat16>(__nv_bfloat16*, float const*, float const*, unsigned char const*, unsigned long, int);
+template __global__ void trans128_80::trans128I8K<float>(float*, float const*, float const*, unsigned char const*, unsigned long, int);

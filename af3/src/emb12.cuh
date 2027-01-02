@@ -112,7 +112,7 @@ recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __r
          const int* __restrict__ tokenIndex, const int* __restrict__ asymId, const int* __restrict__ entityId,
          const int* __restrict__ symId, const float* __restrict__ Wpos, int n, bool residueGate,
          const float* __restrict__ cyclicPeriod = nullptr)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_80UP) LF_TRAP      // (emb12::ready(): a.ptxVersion >= 80)
   extern __shared__ __align__(16) unsigned char sm[];
@@ -177,7 +177,7 @@ template <int WARPS>
 __global__ void __launch_bounds__(WARPS * 32, 1)
 queryK(const P16* __restrict__ pair, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ W,
        const float* __restrict__ row, const float* __restrict__ col, float* __restrict__ act, int n)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_80UP) LF_TRAP      // (emb12::ready(): a.ptxVersion >= 80)
   extern __shared__ __align__(16) unsigned char sm[];
@@ -235,7 +235,7 @@ template <int WARPS>
 __global__ void __launch_bounds__(WARPS * 32, 1)
 exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float* __restrict__ lnO, const float* __restrict__ W,
       P16* __restrict__ pair, size_t rows, float repeat, float divisor)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_80UP) LF_TRAP      // (emb12::ready(): a.ptxVersion >= 80)
   extern __shared__ __align__(16) unsigned char sm[];

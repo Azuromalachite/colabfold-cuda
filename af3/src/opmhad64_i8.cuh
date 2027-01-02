@@ -91,7 +91,7 @@ template <bool USE_HAD64>
 __global__ void __launch_bounds__(256)
 opmHad64Quant1PassK(const half* __restrict__ X, int8_t* __restrict__ Q,
                     float* __restrict__ Sc, int S, int Sp, int M, int Mp)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   extern __shared__ half smem[];
   const int tid = (int)threadIdx.x;
@@ -225,7 +225,7 @@ template <bool USE_HAD64>
 __global__ void __launch_bounds__(256)
 opmHad64Pass1K(const half* __restrict__ X, half* __restrict__ H, uint32_t* __restrict__ uMaxArr,
                int S, int Sp, int M)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   __shared__ half smem[16 * 512];
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -328,7 +328,7 @@ opmHad64Pass1K(const half* __restrict__ X, half* __restrict__ H, uint32_t* __res
 __global__ void __launch_bounds__(256)
 opmHad64Pass2K(const half* __restrict__ H, const uint32_t* __restrict__ uMaxArr,
                int8_t* __restrict__ Q, float* __restrict__ Sc, int Sp, int M, int Mp)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int r = (int)blockIdx.x;
   if (r >= Mp) return;
@@ -371,7 +371,7 @@ __global__ void __launch_bounds__(256)
 opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
                      const float* __restrict__ SR, half* __restrict__ P,
                      int rows, int M, int Mp, float down, unsigned* ovf = nullptr)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int r = (int)blockIdx.x;
   if (r >= rows) return;
@@ -407,7 +407,7 @@ __global__ void __launch_bounds__(256)
 opmRescale4RowsK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
                  const float* __restrict__ SR, half* __restrict__ P,
                  int M, int Mp, float down, unsigned* ovf)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   const int r = 4 * (int)blockIdx.x;
   const float4 l = reinterpret_cast<const float4*>(SL)[blockIdx.x];

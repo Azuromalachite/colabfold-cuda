@@ -312,7 +312,7 @@ struct I8Cfg {
 
 template <int C>
 __global__ void packI8K(const half* __restrict__ W, unsigned char* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_INT8) LF_TRAP      // (eligibleI8Card(): bf16Kernels() && cc 80..88 && int8Asked())
   const int col = blockIdx.x;
@@ -346,7 +346,7 @@ triOutI8K80(const __nv_bfloat16* __restrict__ prod,
             const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
             const unsigned char* __restrict__ Wq, const half* __restrict__ t2,
             PT* __restrict__ pair, int L, int Lp, RectMap rm, int K)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   // Mol-1's most compact products have one or two slabs. Stage only those
@@ -645,7 +645,7 @@ struct F16Cfg {
 
 template <int C>
 __global__ void packF16K(const half* __restrict__ W, half* __restrict__ dst)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (eligibleF16Card() or cc 89/120/121 device->native(ptx>=cc))
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

@@ -50,7 +50,7 @@ __device__ __forceinline__ uint32_t pack4_s8(float a, float b, float c, float d,
 __global__ void __launch_bounds__(128)
 quantOutHad64K(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
                float* __restrict__ S, int totalRows, int np)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __nv_bfloat16 smem[];
@@ -169,7 +169,7 @@ quantOutHad64K(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
 __global__ void __launch_bounds__(128)
 quantInHad64_1PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
                     float* __restrict__ S, int C, int np)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __nv_bfloat16 smem[];
@@ -303,7 +303,7 @@ quantInHad64_1PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
 __global__ void __launch_bounds__(128)
 quantInHad64_2PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
                     float* __restrict__ S, int C, int np)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __nv_bfloat16 sTile[32][65];
@@ -463,7 +463,7 @@ __global__ void __launch_bounds__(128)
 rescaleI32Bf16K(const int32_t* __restrict__ Y, const float* __restrict__ SA,
                 const float* __restrict__ SB, __nv_bfloat16* __restrict__ Out,
                 int np, float alpha)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int row = blockIdx.x;

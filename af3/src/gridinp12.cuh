@@ -48,7 +48,7 @@ template <bool BIAS, bool FAT = false>
 __global__ void __launch_bounds__(FAT ? 512 : WARPS * 32, FAT ? 1 : 2) gridInPK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, uint8_t* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
     int n, int row0, int rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap, float q8s)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if LF_GRID_IN_P12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM121 && __CUDA_ARCH__ == 1210))      // (not LF_LN8's switch: this kernel has no other form)
   constexpr int NTH = WARPS * 32, KS = C / 16, CHUNKS = 3 * WQ / NC, ITEMS = CHUNKS + (BIAS ? 1 : 0);
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
     , const float* __restrict__ vCorr = nullptr
 #endif
     )
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_GRID_IN_P12_GATED_SM89 && __CUDA_ARCH__ == 890))
   if constexpr ((WITH_GATE || H) && __CUDA_ARCH__ != 890) return;

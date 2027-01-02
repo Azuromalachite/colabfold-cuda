@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(128, ATT ? 4 : 5)      // (two LayerNorms' wei
 in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, half* __restrict__ att,
      const float* __restrict__ lnS1, const float* __restrict__ lnO1, const half* __restrict__ wl, const half* __restrict__ wr,
      const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;

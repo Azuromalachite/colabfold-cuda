@@ -558,7 +558,7 @@ __device__ __forceinline__ void pf8_quantGath2RowsRHad128(
 // 1. Pack Wout [128, 128] row-major half -> 2 chunks of [4 ks][64 r][32 B sw32] int8 (16 KB) + wScale[128] f32.
 template <bool RHAD = false>
 __global__ void packWoutI8K(const half* __restrict__ Wout, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_80UP || LF_NEVER_CC8) LF_TRAP      // (eligible(): (sm80Ok || sm89Ok) && bf16Kernels())
   const int bidx = (int)blockIdx.x;
@@ -601,7 +601,7 @@ __global__ void packWoutI8K(const half* __restrict__ Wout, uint8_t* __restrict__
 // 2a. Pack WtIn (tiled triInTiles layout) -> 20 stages x 4 KB + scales (standalone/compat entry point).
 template <bool RHAD = false>
 __global__ void packWtInI8K(const half* __restrict__ WtIn, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int bidx = (int)blockIdx.x;
   const int kPhys = (int)threadIdx.x;
@@ -658,7 +658,7 @@ __global__ void packWtInI8K(const half* __restrict__ WtIn, uint8_t* __restrict__
 template <bool RHAD = false>
 __global__ void packWtInRawI8K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
                                const half* __restrict__ Wg, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_INT8) LF_TRAP      // (eligible() && ccOf() < 89 -> int8Asked() && bf16Kernels())
   const int bidx = (int)blockIdx.x; // 0..639
@@ -712,7 +712,7 @@ __global__ void packWtInRawI8K(const half* __restrict__ Wp, const half* __restri
 template <bool RHAD = false>
 __global__ void packWqkvgWbI8K(const half* __restrict__ Wq, const half* __restrict__ Wb,
                                int heads, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int bidx = (int)blockIdx.x;
   const int kPhys = (int)threadIdx.x;
@@ -775,7 +775,7 @@ template <bool RHAD = false>
 __global__ void packWqkvgWbRawI8K(const half* __restrict__ WqProj, const half* __restrict__ WkProj,
                                   const half* __restrict__ WvProj, const half* __restrict__ WgProj,
                                   const half* __restrict__ WbRaw, int heads, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   if constexpr (LF_NEVER_INT8) LF_TRAP      // (eligible() && ccOf() < 89 -> int8Asked() && bf16Kernels())
   const int bidx = (int)blockIdx.x; // 0..527
@@ -838,7 +838,7 @@ __global__ void packWqkvgWbRawI8K(const half* __restrict__ WqProj, const half* _
 
 // 4. Pack Transition W1 [128, 2*I] + W2 [I, 128] into NC=64 macro-chunks.
 __global__ void packTransW1I8K(const half* __restrict__ W1, uint8_t* __restrict__ out, int I)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int gCol = (int)blockIdx.x;
   const int kPhys = (int)threadIdx.x;
@@ -880,7 +880,7 @@ __global__ void packTransW1I8K(const half* __restrict__ W1, uint8_t* __restrict_
 #endif
 
 __global__ void packTransW2I8K(const half* __restrict__ W2, uint8_t* __restrict__ out, int I)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int cPhys = (int)blockIdx.x;
   const int tid = (int)threadIdx.x;
@@ -1338,7 +1338,7 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
              const uint8_t* __restrict__ wInPack,
              __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
              int n, int np, size_t cs, int abLim)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int C = 128, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, LDT = R + 8;
@@ -1682,7 +1682,7 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ qb,
              half* __restrict__ qkvgOut, half* __restrict__ biasOut,
              int n, int np, size_t cs, int heads, int biasStride)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int C = 128, NQ = 512, WARPS = 8, R = 128, NTH = 256, LDP = R + 8;
@@ -2047,7 +2047,7 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
              const float* __restrict__ qbCol,
              half* __restrict__ qkvgCol, half* __restrict__ biasCol,
              int n, int heads, int biasStride, bool swapBias)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int C = 128, NQ = 512;
@@ -2375,7 +2375,7 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
                int n, size_t r0Chunk, size_t rowsChunk, int I,
                const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
                const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_PAIRFUSE80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80I8K supports NH=0 or NH=16");
@@ -3013,7 +3013,7 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
                    int n, size_t r0Chunk, size_t rowsChunk, int I,
                    const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
                    const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_PAIRFUSE80_I8_SM89 && LF_PAIRFUSE80_I8_TRANS_M128_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80I8M128K supports NH=0 or NH=16");

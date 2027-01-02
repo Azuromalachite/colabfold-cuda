@@ -52,17 +52,9 @@ template __global__ void glu80::upK<__half, true, true, false, 5, false>(__nv_bf
 template __global__ void layerNormRegHK<464>(float const*, __half*, unsigned long, float const*, float const*);
 template __global__ void layerNormVK<128, float, __half, false>(float const*, __half*, unsigned long, float const*, float const*, float);
 template __global__ void layerNormVK<256, float, __half, false>(float const*, __half*, unsigned long, float const*, float const*, float);
-template __global__ void ptc::kMajorK<false>(__half const*, __half*, int, int, int);
 template __global__ void recycleNormBf16K<__nv_bfloat16>(__nv_bfloat16 const*, __nv_bfloat16 const*, __half*, unsigned long, float const*, float const*);
 template __global__ void recycleNormBf16K<float>(__nv_bfloat16 const*, float const*, __half*, unsigned long, float const*, float const*);
 template __global__ void swigluK<float>(float const*, float*, unsigned long, int);
-template __global__ void tc16::contractRK<4>(const __grid_constant__ tc16::ParamsR);
-template __global__ void tc16::contractRK<5>(const __grid_constant__ tc16::ParamsR);
-template __global__ void tc8::contract400_1ctaK<false>(const __grid_constant__ tc8::Params400_1);
-template __global__ void tc8::contract400_1ctaK<true>(const __grid_constant__ tc8::Params400_1);
-template __global__ void tc8::contract528K<3, true>(const __grid_constant__ tc8::Params528);
-template __global__ void tc8::contract528K<4, false>(const __grid_constant__ tc8::Params528);
-template __global__ void tc8::contract528K<4, true>(const __grid_constant__ tc8::Params528);
 template __global__ void tf8::transitionUpF8K<__nv_bfloat16, false>(float const*, float const*, float const*, __nv_fp8_e4m3 const*, float, __nv_fp8_e4m3*, unsigned long, int);
 template __global__ void ti8f::transitionI8K<__nv_bfloat16>(float const*, float*, float const*, float const*, unsigned char const*, unsigned long, int);
 template __global__ void transitionUpSK<256, 4, 2, __nv_bfloat16, __nv_bfloat16>(float const*, float const*, float const*, __half const*, __nv_bfloat16*, unsigned long, int);
@@ -71,10 +63,6 @@ template __global__ void tri90::packTailK<__nv_bfloat16>(__nv_bfloat16 const*, _
 template __global__ void tri90::packTailK<unsigned char>(unsigned char const*, unsigned char*, __nv_bfloat16 const*, __nv_bfloat16*, int, int, int, int, int, unsigned long, unsigned long, int, int);
 template __global__ void triOutWK<256, 4, 2, __nv_bfloat16, __nv_bfloat16>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, unsigned long);
 template __global__ void triOutWK<256, 4, 2, __nv_bfloat16, float>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, unsigned long);
-template __global__ void triout80::packF16K<256>(__half const*, __half*);
-template __global__ void triout80::packI8K<256>(__half const*, unsigned char*);
-template __global__ void triout80::triOutI8K80<__nv_bfloat16, 256, false, 3, 0>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half const*, __nv_bfloat16*, int, int, RectMap, int);
-template __global__ void triout80::triOutI8K80<__nv_bfloat16, 256, true, 3, 0>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half const*, __nv_bfloat16*, int, int, RectMap, int);
 template __global__ void truncNormalK<float>(float*, unsigned long, float, unsigned long, unsigned long);
 template __global__ void zInitAddRowsK<__nv_bfloat16>(__nv_bfloat16*, float const*, float const*, RelIdx, Bonds, float const*, float const*, int, int, unsigned long, unsigned long);
 template __global__ void zInitAddRowsK<float>(float*, float const*, float const*, RelIdx, Bonds, float const*, float const*, int, int, unsigned long, unsigned long);

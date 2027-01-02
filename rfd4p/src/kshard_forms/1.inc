@@ -19,3 +19,7 @@ template __global__ void layerNormWideK<6, __half>(float const*, __half*, int, i
 template __global__ void layerNormWideK<6, float>(float const*, float*, int, int, float const*, float const*, float);
 template __global__ void layerNormWideK<8, __half>(float const*, __half*, int, int, float const*, float const*, float);
 template __global__ void layerNormWideK<8, float>(float const*, float*, int, int, float const*, float const*, float);
+template __global__ void tc5a::flashTc<2, false>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
+template __global__ void tc5a::flashTc<2, true>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
+template __global__ void tc5a::flashTc<3, false>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
+template __global__ void tc5a::flashTc<3, true>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);

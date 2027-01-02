@@ -179,7 +179,7 @@ __host__ __device__ constexpr size_t i8Smem() {
 // Uses uint32_t bit-max so NaN/Inf (>= 0x7f800000u) strictly propagates and zeroes out bad columns.
 template <int Wd>
 __global__ void packGout80I8K(const half* __restrict__ Wo, int C, uint8_t* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
@@ -217,7 +217,7 @@ __global__ void __launch_bounds__(128, i8MinBlocks<Wd>())
 gridOutI8K80(const OT* __restrict__ O, const uint8_t* __restrict__ packedW,
              const float* __restrict__ outBias, PT* __restrict__ pair,
              int C, int n, size_t r0, size_t chunkRows, size_t prs)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRIDOUT80_I8_SM89 && __CUDA_ARCH__ == 890))
   constexpr int KS = Wd / 32, KC = Wd / 64;

@@ -163,7 +163,7 @@ template <int D>
 __global__ void __launch_bounds__(128, D == 8 ? 4 : 2)
 fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
               const half* __restrict__ Wout, float* __restrict__ msa, int sc, int n)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   constexpr int BT = 4, WD = 8 * D, KC = WD / C;              // KC: the contraction's 64-wide chunks
   const int i0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;

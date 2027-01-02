@@ -193,7 +193,7 @@ __device__ __forceinline__ void packCol128_S8(int8_t* dstMat, float* dstSc, int 
 __global__ void __launch_bounds__(128)
 packWoutI8ResK(const half* __restrict__ Wout, int8_t* __restrict__ dstW, float* __restrict__ dstSc,
                uint32_t* __restrict__ badFlag)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int col = (int)threadIdx.x; // 0..127
@@ -216,7 +216,7 @@ packInI8ResK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const 
              int8_t* __restrict__ dstP, int8_t* __restrict__ dstGt, int8_t* __restrict__ dstG,
              float* __restrict__ scP, float* __restrict__ scGt, float* __restrict__ scG,
              uint32_t* __restrict__ badFlag)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int tid = (int)threadIdx.x; // 0..255
@@ -251,7 +251,7 @@ packGinQkvgbI8ResK(const half* __restrict__ Wq, const half* __restrict__ Wk,
                    int8_t* __restrict__ dstQ, int8_t* __restrict__ dstB,
                    float* __restrict__ scQ, float* __restrict__ scB,
                    uint32_t* __restrict__ badFlag)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   float buf[128];
@@ -520,7 +520,7 @@ triInI8Res80K(const __nv_bfloat16* __restrict__ pair,
               half* __restrict__ t2Row,
               unsigned* __restrict__ ovf,
               int n, int np, size_t cs)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
@@ -672,7 +672,7 @@ toutTinI8Res96K(const __nv_bfloat16* __restrict__ prodPlanar,
                 __nv_bfloat16* __restrict__ bPlanar,
                 unsigned* __restrict__ ovf,
                 int n, int np, size_t cs)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
@@ -870,7 +870,7 @@ toutGinI8Res82K(const __nv_bfloat16* __restrict__ prodPlanar,
                 half* __restrict__ biasOut,
                 unsigned* __restrict__ ovf,
                 int n, int np, size_t cs, int heads, int biasStride)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
@@ -1048,7 +1048,7 @@ goutGinI8Res82K(const half* __restrict__ gatheredRow,
                 half* __restrict__ biasCol,
                 unsigned* __restrict__ ovf,
                 int n, int heads, int biasStride, bool swapBias)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];

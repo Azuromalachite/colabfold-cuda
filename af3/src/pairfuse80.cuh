@@ -110,7 +110,7 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
            const half* __restrict__ WtIn,
            __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
            int n, int np, size_t cs, int abLim)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onAmpere())
@@ -403,7 +403,7 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
            const half* __restrict__ Wq, const half* __restrict__ Wb, const float* __restrict__ qb,
            half* __restrict__ qkvgOut, half* __restrict__ biasOut,
            int n, int np, size_t cs, int heads, int biasStride)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onAmpere())
@@ -732,7 +732,7 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
            const half* __restrict__ WqCol, const half* __restrict__ WbCol, const float* __restrict__ qbCol,
            half* __restrict__ qkvgCol, half* __restrict__ biasCol,
            int n, int heads, int biasStride, bool swapBias)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onAmpere())
@@ -1805,7 +1805,7 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
              const half* __restrict__ Wq, const half* __restrict__ Wb, const float* __restrict__ qb,
              half* __restrict__ qkvgOut, half* __restrict__ biasOut,
              int n, int np, size_t cs, int heads, int biasStride)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, NQ = 512, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, NC_G = 64;
@@ -2129,7 +2129,7 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
              const half* __restrict__ WqCol, const half* __restrict__ WbCol, const float* __restrict__ qbCol,
              half* __restrict__ qkvgCol, half* __restrict__ biasCol,
              int n, int heads, int biasStride, bool swapBias)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int C = 128, NQ = 512, KS = 8, NC_G = 64;

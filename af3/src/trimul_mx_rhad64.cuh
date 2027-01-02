@@ -120,7 +120,7 @@ quantOutRHad64_128K(const __nv_bfloat16* __restrict__ X,
                     , const uint8_t* __restrict__ deadCh = nullptr
 #endif
                     )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
@@ -259,7 +259,7 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
                    , const uint8_t* __restrict__ deadCh = nullptr
 #endif
                    )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
@@ -433,7 +433,7 @@ scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
                  , const uint8_t* __restrict__ onlyIf = nullptr
 #endif
                  )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
   if (onlyIf && !onlyIf[0]) {
@@ -491,7 +491,7 @@ scaleNormMarkK(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
                , const uint8_t* __restrict__ onlyIf = nullptr
 #endif
                )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
   if (onlyIf && !onlyIf[0]) {
@@ -531,7 +531,7 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
                       , const uint8_t* __restrict__ onlyIf = nullptr
 #endif
                       )
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4

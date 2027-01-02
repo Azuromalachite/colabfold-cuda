@@ -100,7 +100,7 @@ __device__ __forceinline__ uint32_t pack8_s4(const float (&v)[8], float inv) {
 __global__ void __launch_bounds__(256)
 quantOpmI4_128K(const half* __restrict__ X, uint32_t* __restrict__ Q4, float* __restrict__ S,
                 unsigned* __restrict__ ovf, int rows, int K, int ldX, int Rpad, int Kpad)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ half smT[64][36];
@@ -194,7 +194,7 @@ opmI4_128x128_3st_128K(const uint32_t* __restrict__ A4, const uint32_t* __restri
                        const float* __restrict__ sA, const float* __restrict__ sB,
                        half* __restrict__ P, unsigned* __restrict__ ovf,
                        int M, int N, int ldP, int Mpad, int Npad, int Kpad, float down)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
