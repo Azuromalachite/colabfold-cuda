@@ -3589,7 +3589,7 @@ template <class Pack> inline const unsigned char* i8Packed(const std::string& ke
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(key);
   if (it != made.end()) return it->second;
-  unsigned char* d; CK(cudaMalloc(&d, bytes));
+  unsigned char* d; CK(keptMalloc(&d, bytes));
   pack(d);
   return made.emplace(key, d).first->second;
 }

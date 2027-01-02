@@ -338,7 +338,7 @@ template <int C> inline const unsigned char* packed(const half* Wout) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(Wout);
   if (it != made.end()) return it->second;
-  unsigned char* d; CK(cudaMalloc(&d, (size_t)(C / NC) * Sz<C>::TILE));
+  unsigned char* d; CK(keptMalloc(&d, (size_t)(C / NC) * Sz<C>::TILE));
   packK<C><<<C, C, 0, STREAM>>>(Wout, d);
   return made.emplace(Wout, d).first->second;
 }
