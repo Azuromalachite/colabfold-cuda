@@ -21,7 +21,7 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 // 8-bit 4x4: a last block of 16 or 32 keys takes the form for 32, one of 48 or 64 that for 64 (V8T==2, and V8T==0 with --approx).
 #include "fl8_4x4_unified.h"
 #ifndef LF_FL16_LEAN
-#define LF_FL16_LEAN 0   // (C409 port: lean E4M3 write-out in writeOut4x4 p.out8 path, 0-ULP byte-identical & identical pvOvf verdict; 0 = off, 1 = on)
+#define LF_FL16_LEAN 1   // (C409 port: lean E4M3 write-out in writeOut4x4 p.out8 path, 0-ULP byte-identical & identical pvOvf verdict; 0 = off, 1 = on)
 #endif
 #if LF_FL16_LEAN != 0 && LF_FL16_LEAN != 1
 #error "LF_FL16_LEAN must be 0 or 1"
