@@ -4,6 +4,7 @@ Use existing OpenDDE input directories, a parent executable and a patched
 executable. No weight or input downloads. See ddeproj89.md for an example.
 """
 import argparse
+from collections import Counter, defaultdict
 import csv
 import hashlib
 from pathlib import Path
@@ -53,7 +54,7 @@ EXPECTED_DISPATCH = {
 }
 
 
-def check_dispatch(path, mode):
+def check_dispatch(path, mode, diagnostics=None):
     if mode not in EXPECTED_DISPATCH:
         raise ValueError(f"unknown dispatch mode {mode!r}; expected one of {sorted(EXPECTED_DISPATCH)}")
     with path.open() as f:
@@ -70,7 +71,20 @@ def check_dispatch(path, mode):
         if r.get("kernel") is None or (mode == "graph" and r.get("graph") is None):
             raise RuntimeError(f"truncated trace row {idx} in {path}")
     proj = [r for r in rows if "ddeproj89::project" in r["kernel"]]
-    seen = {int(m[1]) for r in proj if (m := re.search(r"Kind\)(\d+)", r["kernel"]))}
+    seen = set()
+    grids = defaultdict(Counter)
+    for r in proj:
+        if m := re.search(r"Kind\)(\d+)", r["kernel"]):
+            kind = int(m[1])
+            seen.add(kind)
+            if diagnostics is not None:
+                grids[kind][r.get("grid_x") or "?"] += 1
+    # Equal launch counts can hide different chunk sizes. Keep the grids
+    # in the error before TemporaryDirectory removes the traces.
+    if diagnostics is not None:
+        for kind in sorted(grids):
+            counts = ", ".join(f"{grid} x{n}" for grid, n in grids[kind].items())
+            diagnostics.append(f"{path.parent.name} Kind {kind} grid_x: {counts}")
     expected = EXPECTED_DISPATCH[mode]
     if seen != expected or (mode == "off" and proj):
         raise RuntimeError(f"expected {expected}, got {seen}, {len(proj)} projection launches")
@@ -160,7 +174,14 @@ def main(argv=None):
             right = fold(args.candidate.resolve(), args.bundle.resolve(), inputs, b, flags, bool(mode))
             diff = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
             if diff:
-                raise RuntimeError(f"output files differ {diff}")
+                details = [f"output files differ {diff}"]
+                if mode:
+                    for dest, expected in ((a, "off"), (b, mode)):
+                        try:
+                            check_dispatch(dest / "trace.tsv", expected, details)
+                        except (RuntimeError, OSError, ValueError, csv.Error) as exc:
+                            details.append(f"{dest.name} dispatch: {exc}")
+                raise RuntimeError("\n".join(details))
             if mode:
                 ar = check_dispatch(a / "trace.tsv", "off")
                 br = check_dispatch(b / "trace.tsv", mode)
