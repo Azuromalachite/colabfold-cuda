@@ -20,6 +20,12 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 #include "q16bytes.h"
 // 8-bit 4x4: a last block of 16 or 32 keys takes the form for 32, one of 48 or 64 that for 64 (V8T==2, and V8T==0 with --approx).
 #include "fl8_4x4_unified.h"
+#ifndef LF_FL16_LEAN
+#define LF_FL16_LEAN 0   // (C409 port: lean E4M3 write-out in writeOut4x4 p.out8 path, 0-ULP byte-identical & identical pvOvf verdict; 0 = off, 1 = on)
+#endif
+#if LF_FL16_LEAN != 0 && LF_FL16_LEAN != 1
+#error "LF_FL16_LEAN must be 0 or 1"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1468,6 +1474,50 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
 #endif
   const float inv0 = acc.inv(0, 1.f), inv1 = acc.inv(1, 1.f);
   uint32_t bad = 0u;
+#if defined(LF_FL16_4X4_TU) && LF_O16_BYTES != 0 && LF_FL16_LEAN
+  if constexpr (APPROX && GATED == 0 && !GATHER_E8) {
+    if (p.out8) {
+      const size_t oPsL = p.outPosStride;
+      const int byteOff = ((tig >> 1) << 3) + ((tig & 1) << 4);
+      const size_t oOffL = (size_t)(row0 + wg) * p.outRowStride
+                         + (size_t)(qOff + warp * 16 + g) * oPsL + h * 32 + byteOff;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const float inv = side ? inv1 : inv0;
+        const int i = qOff + warp * 16 + side * 8 + g;
+        const bool ok = live && i < p.n;
+        uint32_t e0, e1, e2, e3;
+        if constexpr (VSUB) {
+          e0 = acc.packOutSubE8(0, side, inv, p.vShift);
+          e1 = acc.packOutSubE8(1, side, inv, p.vShift);
+          e2 = acc.packOutSubE8(2, side, inv, p.vShift);
+          e3 = acc.packOutSubE8(3, side, inv, p.vShift);
+        } else {
+          e0 = acc.packOutE8(0, side, inv);
+          e1 = acc.packOutE8(1, side, inv);
+          e2 = acc.packOutE8(2, side, inv);
+          e3 = acc.packOutE8(3, side, inv);
+        }
+        const uint32_t w0 = e0 | (e1 << 16), w1 = e2 | (e3 << 16);
+        const uint32_t s = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+        const uint2 out2 = (tig & 1) ? make_uint2(s, w1) : make_uint2(w0, s);
+        const uint32_t ao[4] = { acc.o[side], acc.o[2 + side], acc.o[4 + side], acc.o[6 + side] };
+        uint32_t bd = expCarry2_4(acc.sideMax(ao, side));
+        if (((acc.l[side] & 0x7fffu) == 0u) || (ovfMask & (side ? (ovfBitLo << 1) : ovfBitLo))) { bd |= 0x80008000u; }
+        if constexpr (PIN_OVF) { bd |= (ovfMask & 0x80008000u); }
+        if (ok) *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (oOffL + (side ? (size_t)8 * oPsL : (size_t)0))) = out2;
+        bad |= ok ? bd : 0u;
+      }
+#if LF_FL8_EPILOGUE_OPT
+      if (badAccum) { *badAccum |= bad; }
+      else if ((bad & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#else
+      if ((bad & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#endif
+      return;
+    }
+  }
+#endif
 #pragma unroll
   for (int side = 0; side < 2; ++side) {
     const float inv = side ? inv1 : inv0;
@@ -1692,7 +1742,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
         }
       }
     } else {
-#if defined(LF_FL16_4X4_TU) && LF_O16_BYTES != 0
+#if defined(LF_FL16_4X4_TU) && LF_O16_BYTES != 0 && !LF_FL16_LEAN
       if constexpr (APPROX) {
         if (p.out8) {
           uint32_t e0, e1, e2, e3;

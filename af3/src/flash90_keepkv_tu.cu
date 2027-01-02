@@ -17,6 +17,12 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 #ifndef LF_HOPPER_NO_SERIAL_WAITS
 #define LF_HOPPER_NO_SERIAL_WAITS 1
 #endif
+#ifndef LF_FL16C_LEAN
+#define LF_FL16C_LEAN 0   // (C412 port: lean E4M3 write-out in flash90K_q6Fold p.out8 path, 0-ULP byte-identical & identical pvOvf verdict; 0 = off, 1 = on)
+#endif
+#if LF_FL16C_LEAN != 0 && LF_FL16C_LEAN != 1
+#error "LF_FL16C_LEAN must be 0 or 1"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -2164,6 +2170,40 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       const float inv0 = 1.f / __low2float(asH2(l6[0]));
       const float inv1 = 1.f / __low2float(asH2(l6[1]));
       uint32_t hBad6 = 0u;
+#if LF_Q8O8_16_FULL && LF_FL16C_LEAN
+      if constexpr (Q8O8 && !E8) {
+        if (p.out8) {
+          const size_t oPsC6 = p.outPosStride;
+          const size_t oOffC6 = (size_t)(row0 + wr) * p.outRowStride
+                              + (size_t)(384 + g) * oPsC6 + h * D + ((tig & 1) * 2 + (tig >> 1)) * 8;
+#pragma unroll
+          for (int side = 0; side < 2; ++side) {
+            const float inv = side ? inv1 : inv0;
+            const int i = 384 + side * 8 + g;
+            const bool okC = live && i < n;
+            uint32_t r[4];
+#pragma unroll
+            for (int e4 = 0; e4 < 4; ++e4) {
+              const float2 fv = __half22float2(asH2(o6[2 * e4 + side]));
+              r[e4] = pack2(fv.x * inv, fv.y * inv);
+            }
+            const uint32_t bd = expCarry2K(l6[side]) | expCarry2K(r[0]) | expCarry2K(r[1]) | expCarry2K(r[2]) | expCarry2K(r[3]);
+            hBad6 |= okC ? bd : 0u;
+            uint16_t b[4];
+#pragma unroll
+            for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+            const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+            const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+            const uint32_t K = (tig & 1) ? B : A;
+            const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+            const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+            if (okC) *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (oOffC6 + (side ? (size_t)8 * oPsC6 : (size_t)0))) = out8;
+          }
+          if ((hBad6 & 0x80008000u) && p.pvOvf) atomicExch(p.pvOvf, 1u);
+          continue;
+        }
+      }
+#endif
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
@@ -2179,7 +2219,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           if constexpr (!APPROX) m |= expCarry2K(r[e4]);
         }
         if (live && i < n && ((m & 0x80008000u) || !isfinite(inv))) hBad6 = 1u;
-#if LF_Q8O8_16_FULL
+#if LF_Q8O8_16_FULL && !LF_FL16C_LEAN
         if constexpr (Q8O8 && !E8) {
           if (p.out8) {
             if (live && i < n && ((expCarry2K(r[0]) | expCarry2K(r[1]) | expCarry2K(r[2]) | expCarry2K(r[3])) & 0x80008000u)) hBad6 = 1u;
@@ -2573,6 +2613,41 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
     const float inv0 = 1.f / __low2float(asH2(lh[0]));
     const float inv1 = 1.f / __low2float(asH2(lh[1]));
     uint32_t hBad = 0u;
+#if LF_Q8O8_16_FULL && LF_FL16C_LEAN
+    if constexpr (Q8O8 && !E8) {
+      if (p.out8) {
+        const size_t oPsC = p.outPosStride;
+        const size_t oOffC = (size_t)(row0 + wr) * p.outRowStride
+                           + (size_t)(q0 + wiw * 16 + g) * oPsC + h * D + ((tig & 1) * 2 + (tig >> 1)) * 8;
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const float inv = side ? inv1 : inv0;
+          const int i = q0 + wiw * 16 + side * 8 + g;
+          const bool okC = live && i < n;
+          uint32_t r[4];
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) {
+            const float2 fv = __half22float2(asH2(oh[2 * e4 + side]));
+            const half2 h2 = __floats2half2_rn(fv.x * inv, fv.y * inv);
+            r[e4] = *reinterpret_cast<const uint32_t*>(&h2);
+          }
+          const uint32_t bd = expCarry2K(lh[side]) | expCarry2K(r[0]) | expCarry2K(r[1]) | expCarry2K(r[2]) | expCarry2K(r[3]);
+          hBad |= okC ? bd : 0u;
+          uint16_t b[4];
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+          const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+          const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+          const uint32_t K = (tig & 1) ? B : A;
+          const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+          const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+          if (okC) *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (oOffC + (side ? (size_t)8 * oPsC : (size_t)0))) = out8;
+        }
+        if ((hBad & 0x80008000u) && p.pvOvf) atomicExch(p.pvOvf, 1u);
+        continue;
+      }
+    }
+#endif
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
       const float inv = side ? inv1 : inv0;
@@ -2589,7 +2664,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         if constexpr (!APPROX) m |= expCarry2K(r[e4]);
       }
       if (live && i < n && ((m & 0x80008000u) || !isfinite(inv))) hBad = 1u;
-#if LF_Q8O8_16_FULL
+#if LF_Q8O8_16_FULL && !LF_FL16C_LEAN
       if constexpr (Q8O8 && !E8) {
         if (p.out8) {
           if (live && i < n && ((expCarry2K(r[0]) | expCarry2K(r[1]) | expCarry2K(r[2]) | expCarry2K(r[3])) & 0x80008000u)) hBad = 1u;
