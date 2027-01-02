@@ -14,9 +14,12 @@ for name in only:
     seq, a3m = cases[name]
     chain = {"sequence": seq, "count": 1}
     if a3m: chain["unpairedMsaPath"] = a3m; chain["pairedMsaPath"] = ""
-    jp = pathlib.Path(f"mol1/{name}.json").absolute(); jp.parent.mkdir(exist_ok=True)
+    work = pathlib.Path("mol1") / ("one-fold" if E2E else "")
+    work.mkdir(parents=True, exist_ok=True)
+    jp = pathlib.Path(f"{work}/{name}.json").absolute()
     jp.write_text(json.dumps([{"name": name, "sequences": [{"proteinChain": chain}]}]))
-    out = pathlib.Path(f"mol1/out-{ARM}-{name}").absolute(); shutil.rmtree(out, ignore_errors=True)
+    out = pathlib.Path(f"{work}/out-{ARM}-{name}").absolute()
+    if out.exists(): shutil.rmtree(out)
     stop = threading.Event(); mem = []; th = threading.Thread(target=peak_watch, args=(stop, mem)); th.start()
     t0 = time.time()
     p = subprocess.run([f"{H}/uplift/mol1-venv/bin/python", "-c", "from mol.runner.batch_inference import mol_cli; mol_cli()", "pred",
@@ -24,12 +27,19 @@ for name in only:
                         "--use_msa", "true" if a3m else "false", "-s", "101" if E2E else "101,102", "-c", "4",
                         "-p", "200", "-e", "1", "-d", "bf16", *ARGS],
                        cwd=f"{H}/mol1/Mol-1", capture_output=True, text=True, env={**{k: v for k, v in os.environ.items() if k != "LAYERNORM_TYPE"}, "PYTHONPATH": f"{H}/mol1/Mol-1", "MOL_ROOT_DIR": H, "CUDA_HOME": f"{H}/uplift/cuda13", "PATH": f"{H}/uplift/cuda13/bin:" + os.environ["PATH"]})
-    open(f"mol1/{name}_{ARM}.log", "w").write(p.stdout + p.stderr)
     t = time.time() - t0; stop.set(); th.join()
+    open(f"{work}/{name}_{ARM}.log", "w").write(p.stdout + p.stderr)
     log = p.stdout + p.stderr
     fw = [float(x) for x in re.findall(r"Model forward time:\s*([\d.]+)", log)]
     if p.returncode or len(fw) < (1 if E2E else 2): print(name, "FAILED rc", p.returncode, log[-3000:]); continue
-    if E2E: print("e2e mol1", ARM, name, {"process_s": round(t, 1)}, flush=True); continue
+    if E2E:
+        # The end-to-end measurement ends with a saved structure, as in if2_fast.py.
+        if not any(q.is_file() and q.stat().st_size for q in out.rglob("*")
+                   if q.name.lower().endswith((".cif", ".cif.gz", ".mmcif", ".mmcif.gz", ".pdb", ".pdb.gz"))):
+            print(name, "FAILED: no nonempty structure", flush=True)
+            continue
+        print("e2e mol1", ARM, name, {"process_s": round(t, 1)}, flush=True)
+        continue
     res[name] = {"process_s": round(t, 1), "first_ms": round(fw[0] * 1000), "warm_ms": round(fw[1] * 1000), "gpu_peak_mib": max(mem)}
     print("mol1", ARM, name, res[name], flush=True)
 # Only the two-seed run owns the warm record, including an empty failed run.

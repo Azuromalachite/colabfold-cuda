@@ -26,19 +26,30 @@ for name in only:
     seq, a3m = cases[name]
     comp = {"seq": seq, "chain_id": "A"}
     if a3m: comp["msa_path"] = a3m
-    jp = pathlib.Path(f"rf3/{name}_r4.json").absolute(); jp.write_text(json.dumps([{"name": f"{name}_{i}", "components": [comp]} for i in range(1 if E2E else 2)]))
-    out = pathlib.Path(f"rf3/outkit{MODE}-{name}").absolute(); shutil.rmtree(out, ignore_errors=True)
+    work = pathlib.Path("rf3") / ("one-fold" if E2E else "")
+    work.mkdir(parents=True, exist_ok=True)
+    jp = pathlib.Path(f"{work}/{name}_r4.json").absolute()
+    jp.write_text(json.dumps([{"name": f"{name}_{i}", "components": [comp]} for i in range(1 if E2E else 2)]))
+    out = pathlib.Path(f"{work}/outkit{MODE}-{name}").absolute()
+    if out.exists(): shutil.rmtree(out)
     stop = threading.Event(); mem = []; th = threading.Thread(target=peak_watch, args=(stop, mem)); th.start()
     t0 = time.time()
     p = subprocess.run([PY, f"{H}/h2h/rf3_kit_run.py", "fold", f"inputs={jp}",
                         f"ckpt_path={H}/uplift/rf3w/rf3_foundry_01_24_latest_remapped.ckpt", f"out_dir={out}",
                         "n_recycles=4", "diffusion_batch_size=1", "num_steps=200", "seed=1", "early_stopping_plddt_threshold=null"],
                        capture_output=True, text=True, env=KENV)
-    open(f"rf3/{name}_kit_{MODE}.log","w").write(p.stdout + p.stderr)
     t = time.time() - t0; stop.set(); th.join()
+    open(f"{work}/{name}_kit_{MODE}.log","w").write(p.stdout + p.stderr)
     ms = [float(x) for x in re.findall(r"H2H validation_step (\d+) ms", p.stdout + p.stderr)]
     if p.returncode or len(ms) < (1 if E2E else 2): print(name, "FAILED", (p.stdout + p.stderr)[-2000:]); continue
-    if E2E: print("e2e rf3 kit", MODE, name, {"process_s": round(t, 1)}, flush=True); continue
+    if E2E:
+        # The end-to-end measurement ends with a saved structure, as in if2_fast.py.
+        if not any(q.is_file() and q.stat().st_size for q in out.rglob("*")
+                   if q.name.lower().endswith((".cif", ".cif.gz", ".mmcif", ".mmcif.gz", ".pdb", ".pdb.gz"))):
+            print(name, "FAILED: no nonempty structure", flush=True)
+            continue
+        print("e2e rf3 kit", MODE, name, {"process_s": round(t, 1)}, flush=True)
+        continue
     res[name] = {"process_s": round(t, 1), "first_ms": round(ms[0]), "warm_ms": round(ms[1]), "gpu_peak_mib": max(mem)}
     print("rf3 kit", MODE, name, res[name], flush=True)
 # Only the two-prediction run owns the warm record, including an empty failed run.
