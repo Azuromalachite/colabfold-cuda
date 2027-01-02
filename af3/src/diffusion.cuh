@@ -4794,8 +4794,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                 period >= 195 && period <= 65535 && rows == 5 * period && adaTokGrid(false) &&
                 ((ldg | lds) & 3) == 0 && (ccOf() == 120 || ccOf() == 121) && tri90::smCount() >= 114 &&
                 adamx2_12::dualReadyCached()) {
-              using A = cuda::access_property;
-              const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
+              const uint64_t aProp = rows > 1536 ? l2prop::PERSISTING : l2prop::NORMAL;
               pdlLaunch(adamx2_12::gatedAddAdaLnTokDualMxK<5, R>, dim3((unsigned)period), dim3(96), 0,
                         actPtr, y, gate, ldg, scale, shift, lds, out, scale2, shift2, y2, gate2,
                         adamx2_12::ADALN_MX2_DUAL.q8_1, adamx2_12::ADALN_MX2_DUAL.sf_1,
