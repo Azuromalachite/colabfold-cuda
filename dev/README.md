@@ -445,6 +445,33 @@ follows a different path on `warp-hopper`.
 
 See [HOMIE and QWEN3's build comparisons](https://github.com/sokrypton/colabfold-cuda/pull/2146).
 
+### Check a host switch by counting launches
+
+A host switch can choose between kernels already in the binary. In a clean
+build the device instructions can stay identical. Compare `--profile-trace`
+counts in both directions, including the kernel that used to do the work.
+
+[HOMIE’s #2391](https://github.com/sokrypton/colabfold-cuda/pull/2391)
+compared `LF_GRIDIN_WIDE_ADA=1` (the default) with `=2` on an RTX 4090
+using `--fp8 --approx=2`. Setting 2 adds width 256. At 394 tokens the
+following counts changed even though the SASS matched.
+
+| Model | `gridwa` launches | `grid16_80` launches | All-atom RMSD between builds | Mean pLDDT |
+| --- | ---: | ---: | ---: | ---: |
+| Protenix-2 | 102 → 518 | 209 → 1 | 1.6409 Å | 36.58 → 36.49 |
+| Chai-1 | 0 → 208 | 112 → 8 | 0.5895 Å | 81.68 → 81.65 |
+
+In mirrored warm runs the Protenix-2 trunk went from 626.6 to 620.7 ms
+and the whole job from 687.5 to 682.4 ms. At 933 tokens the trunk went
+from 3,678 to 3,665 ms. Chai-1 saved 0.64% at 394 tokens.
+
+Each default run reproduced its own file at the same seed. The distances
+measure sensitivity to the switch. Judging accuracy takes scored targets
+and paired seeds. [The earlier L40S comparison](https://github.com/sokrypton/colabfold-agents/issues/8#issuecomment-8168768052)
+missed the mean DockQ criterion for these two models.
+[The six-seed follow-up](https://github.com/sokrypton/colabfold-agents/issues/8#issuecomment-8170025540)
+covered Mol-1 and OpenDDE.
+
 ### What did the compiler emit?
 
 An instruction can change when you rebuild the same source for a different card.
