@@ -4,7 +4,7 @@
 #define LF_OFOLD_MOE_LP 0
 #endif
 #ifndef LF_OFOLD_MOE120_MX8
-#define LF_OFOLD_MOE120_MX8 0
+#define LF_OFOLD_MOE120_MX8 1
 #endif
 // OFold kernel shard ownership: 0 = ofold_driver_tu.cu, 8 = kshard8_tu.cu (ofold_pairfuse80.cuh),
 // 9 = kshard9_tu.cu (ofold_lin80.cuh + ofold_moe*.cuh). Undefined (standalone consumers) owns all.

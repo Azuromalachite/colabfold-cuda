@@ -7,7 +7,7 @@
 
 #ifndef LF_OFOLD_MOE120_NV4_MODE
 // 0 = off (exact r2_fp8y), 1 = P1 (MX8 Up + NVFP4 Dn), 2 = P2 (NVFP4 Up + NVFP4 Dn)
-#define LF_OFOLD_MOE120_NV4_MODE 0
+#define LF_OFOLD_MOE120_NV4_MODE 2
 #endif
 #if LF_OFOLD_MOE120_NV4_MODE < 0 || LF_OFOLD_MOE120_NV4_MODE > 2
 #error "LF_OFOLD_MOE120_NV4_MODE must be 0, 1, or 2"
