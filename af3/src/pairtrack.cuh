@@ -6004,11 +6004,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
       constexpr bool wantArmedGout = false;
 #endif
+      const int chainMaxF8 = (ccOf() == 120) ? 4096 : chainMax;
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
-      if (gridChainF8(n, wantArmedGout) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMax && maxR < (size_t)n &&
+      if (gridChainF8(n, wantArmedGout) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMaxF8 && maxR < (size_t)n &&
+#if LF_GRID_STRIP12_HOST
+          !stripActive &&
+#endif
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
 #else
-      if (gridChainF8(n, wantArmedGout) && chain && !lean && f8 && n <= chainMax && maxR < (size_t)n &&
+      if (gridChainF8(n, wantArmedGout) && chain && !lean && f8 && n <= chainMaxF8 && maxR < (size_t)n &&
+#if LF_GRID_STRIP12_HOST
+          !stripActive &&
+#endif
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
 #endif
         const size_t nk = ((size_t)n + 63) / 64 * 64;
