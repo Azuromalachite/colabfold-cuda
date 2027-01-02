@@ -10077,7 +10077,8 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   float* act = scratch<float>("dec.act", qRows * C);
 #if LF_ORBIT_DEC90
   // Allocate on the uncaptured call too so stream capture never allocates scratch.
-  float* orbitUpd = (ATOM_HALF && C == 128 && NS == 5 && hopperKernels() && lfmath::allowApprox())
+  float* orbitUpd = (ATOM_HALF && C == 128 && NS == 5 && hopperKernels() && lfmath::allowApprox() &&
+                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
                         ? scratch<float>("orbit.dec.upd", qRows * 4)
                         : nullptr;
 #endif
@@ -10149,6 +10150,9 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   } else if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
   bool prevFolded = false;
+#if LF_ORBIT_DEC90
+  if (d.blocks.empty()) DEC_FUSE_LN.orbitStride = 0;
+#endif
   for (size_t b = 0; b < d.blocks.size(); ++b) {
     const bool last = b + 1 == d.blocks.size();
     const float* prevGate = (b > 0 && !prevFolded) ? d.blocks[b - 1].tg : nullptr;
@@ -10169,6 +10173,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     // (orbitStride = 0, orbitUsed = false) whenever the last block declines or runs an unsupported form.
     const bool emitOrbit = last && DEC_FUSE_LN.orbitStride != 0 && DEC_RAW_UPD && DEC_FUSE_LN.request &&
                            ATOM_HALF && C == 128 && !part && !st.noResidual && NS == 5 &&
+                           !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                            orbitUpd != nullptr && lenW(Dd + ".atomFeaturesToPositionUpdate") == (size_t)C * 3;
     if (last && !emitOrbit) DEC_FUSE_LN.orbitStride = 0;
     if (emitOrbit) {

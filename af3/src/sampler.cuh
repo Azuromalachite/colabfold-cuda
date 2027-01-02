@@ -1920,7 +1920,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       DEC_FUSE_LN = DecFuseLnInfo{};
 #if LF_ORBIT_DEC90
       const int orbitStride = (fuseStep && diffBndOn && bridgeOn && ns == 5 &&
-                               hopperKernels() && lfmath::allowApprox()) ? 4 : 0;
+                               hopperKernels() && lfmath::allowApprox() &&
+                               !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? 4 : 0;
 #endif
       if (fuseStep) {
         DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn;

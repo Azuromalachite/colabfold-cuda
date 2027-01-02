@@ -271,7 +271,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
 
 void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl
 #if LF_ORBIT_DEC90
-                    , int orbitStride, bool* orbitLaunched
+                    , int orbitStride, bool* orbitLaunched, bool orbitRetry
 #endif
 ) {
   gStream = stream; gPdl = usePdl;
@@ -433,7 +433,7 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
         if (!noResidual) {
           const bool isS5 = s5Env && q1 > 0 && A == 5 * q1;
 #if LF_ORBIT_DEC90
-          const bool orbitOk = orbitStride == 4 && hasTr2 && isS5 && !p.out && !p.actOut16 && !p.act16Out &&
+          const bool orbitOk = !orbitRetry && orbitStride == 4 && hasTr2 && isS5 && !p.out && !p.actOut16 && !p.act16Out &&
                                p.orbitUpd && p.orbitMask && p.orbitScale && p.orbitWp;
           if (orbitOk) {
             if constexpr (NA == 80) {

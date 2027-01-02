@@ -749,7 +749,7 @@ inline int atomsTileN(size_t A, bool strictRows = false) {
 }
 LF_H90_LAUNCH(void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl));
 #if LF_ORBIT_DEC90
-LF_H90_LAUNCH(void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl, int orbitStride = 0, bool* orbitLaunched = nullptr));
+LF_H90_LAUNCH(void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl, int orbitStride = 0, bool* orbitLaunched = nullptr, bool orbitRetry = false));
 #else
 LF_H90_LAUNCH(void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl));
 #endif
@@ -1024,11 +1024,14 @@ LF_ONCE_H void runLn(float* act, const half* y, const float* gate, const float* 
   p.cond16 = cond16; p.actIn16 = actIn16; p.actOut16 = actOut16;
 #if defined(LF_AF3_MAIN_TU)
 #if LF_ORBIT_DEC90
-  if (orbitDec.stride) {
+  const bool orbitRetry = fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD;
+  const int orbStride = orbitRetry ? 0 : orbitDec.stride;
+  if (orbStride) {
     p.orbitUpd = orbitDec.upd; p.orbitMask = orbitDec.mask;
     p.orbitScale = orbitDec.scale; p.orbitOffset = orbitDec.offset; p.orbitWp = orbitDec.wp;
   }
-  tu_launchFfnLn(p, A, q1, up, hasTr2, noResidual, attOut != nullptr, fresh, STREAM, pdlOn(), orbitDec.stride, &orbitDec.launched);
+  tu_launchFfnLn(p, A, q1, up, hasTr2, noResidual, attOut != nullptr, fresh, STREAM, pdlOn(),
+                 orbStride, &orbitDec.launched, orbitRetry);
 #else
   tu_launchFfnLn(p, A, q1, up, hasTr2, noResidual, attOut != nullptr, fresh, STREAM, pdlOn());
 #endif
