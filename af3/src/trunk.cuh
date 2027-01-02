@@ -1886,7 +1886,7 @@ __global__ void __launch_bounds__(256, 8) templateExit64K(
     sum += __shfl_xor_sync(~0u, sum, o);
     sq += __shfl_xor_sync(~0u, sq, o);
   }
-  const float mean = sum / 64.f, v = sq / 64.f - mean * mean + 1e-5f, inv = rsqrtf(v < 0.f ? 1e-5f : v);
+  const float mean = sum / 64.f, v = sq / 64.f - mean * mean + 1e-5f, inv = rsqrtf(v <= 0.f ? 1e-5f : v);
   __syncwarp();
 #pragma unroll
   for (int k = 0; k < 2; ++k) {

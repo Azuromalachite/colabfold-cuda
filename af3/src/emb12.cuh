@@ -257,7 +257,7 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
       float4 s[2] = {}, q[2] = {};
 #pragma unroll
       for (int i = 0; i < 4; ++i) acc4(s[i & 1], q[i & 1], v[b][i]);
-      const float mean = tree(s[0], s[1]) / 64.f, sq = tree(q[0], q[1]), vr = sq / 64.f - mean * mean + 1e-5f, inv = rsqrtf(vr < 0.f ? 1e-5f : vr);
+      const float mean = tree(s[0], s[1]) / 64.f, sq = tree(q[0], q[1]), vr = sq / 64.f - mean * mean + 1e-5f, inv = rsqrtf(vr <= 0.f ? 1e-5f : vr);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const float4 sci = __ldg(reinterpret_cast<const float4*>(lnS + tig * 4 + i * 16));

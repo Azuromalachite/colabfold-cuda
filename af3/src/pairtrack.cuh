@@ -666,7 +666,7 @@ centerNormK(const float* __restrict__ prod, TO* __restrict__ out, size_t r0, siz
 #pragma unroll 8
       for (int c = 0; c < CC; ++c) { float v = T_[c * 33 + tx]; a += v; b += v * v; }
     }
-    float m = a / CC; mean[tx] = m; float v = b / CC - m * m + 1e-5f; inv[tx] = rsqrtf(v < 0.f ? 1e-5f : v);
+    float m = a / CC; mean[tx] = m; float v = b / CC - m * m + 1e-5f; inv[tx] = rsqrtf(v <= 0.f ? 1e-5f : v);
   }
   __syncthreads();
   float m0 = mean[ty], m1 = mean[ty + 8], m2 = mean[ty + 16], m3 = mean[ty + 24];
@@ -767,7 +767,7 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
   if (ty == 0) {
     float a = 0, b = 0;
     for (int k = 0; k < 8; ++k) { a += ps[k][tx]; b += pss[k][tx]; }
-    float m = a / C; mean[tx] = m; float v = b / C - m * m + 1e-5f; inv[tx] = rsqrtf(v < 0.f ? 1e-5f : v);
+    float m = a / C; mean[tx] = m; float v = b / C - m * m + 1e-5f; inv[tx] = rsqrtf(v <= 0.f ? 1e-5f : v);
   }
   __syncthreads();
   for (int ry = ty; ry < 32; ry += 8) {
@@ -1883,7 +1883,7 @@ __global__ void rectCenterNormK(const float* prod, TO* out, size_t q0, size_t cn
   if (ty == 0) {
     float a = 0, b = 0;
     for (int k = 0; k < 8; ++k) { a += ps[k][tx]; b += pss[k][tx]; }
-    float mu = a / C; mean[tx] = mu; float v = b / C - mu * mu + 1e-5f; inv[tx] = rsqrtf(v < 0.f ? 1e-5f : v);
+    float mu = a / C; mean[tx] = mu; float v = b / C - mu * mu + 1e-5f; inv[tx] = rsqrtf(v <= 0.f ? 1e-5f : v);
   }
   __syncthreads();
   // out[row][c]: each warp row of the block writes a row's channels; the reads of prod are strided by
