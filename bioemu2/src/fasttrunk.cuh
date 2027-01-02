@@ -193,7 +193,7 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
       return;
     }
   }
-  if (T >= BIOEMU2_FUSED_MIN && fused256Fits()) triangle256(z, nullptr, T, C, Tn, outgoing);
+  if (T >= BIOEMU2_FUSED_MIN && fused256Fits()) triangle256(z, nullptr, T, C, Tn, outgoing, "", true);   // (true: no padded size, which the room check above does not count)
   else triangleFast(z, pairOnes((size_t)T * T), T, C, Tn, outgoing);
 }
 inline void pairTransitionFast(float* z, const std::string& p, int l) {
@@ -370,8 +370,8 @@ inline void pairBlocksFast16(__nv_bfloat16* z16, const std::string& outP, const 
     }
     case be2_pair16::PairBlockPath::Standard16: {
       for (int idx = 0; idx < count; ++idx) {
-        triangle256(pair, nullptr, T, C, tOut[idx], true);
-        if (!triangle256(pair, nullptr, T, C, tIn[idx], false, canFuseTr ? tTr[idx] : ""))
+        triangle256(pair, nullptr, T, C, tOut[idx], true, "", true);
+        if (!triangle256(pair, nullptr, T, C, tIn[idx], false, canFuseTr ? tTr[idx] : "", true))
           transitionPair16(pair, (size_t)T * T, C, tTr[idx]);
       }
       return;
