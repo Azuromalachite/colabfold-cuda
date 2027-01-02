@@ -514,12 +514,18 @@ inline void printStats(const char* why = "exit") {
   }
 }
 
+// #2247: the INT8-only path uses RHad64 + cuBLAS. The packed INT4
+// product consumes K in groups of 128, so retain that alignment for
+// every layer in mixed mode, including compacted FFNs.
+inline int widthStep(const State& st) { return st.splitLayer <= 0 ? 64 : 128; }
+
 inline void noteShape(int C, int F) {
   State& st = state();
   if (!st.enabled || st.shapeWarned) return;
-  if ((C & 127) != 0 || (F & 127) != 0) {
+  const int step = widthStep(st);
+  if (C % step || F % step) {
     st.shapeWarned = true;
-    fprintf(stderr, "LF_ESMC_I4R: unsupported width C=%d F=%d (need C%%128==0 and F%%128==0 for IMMA.16864/INT8 paths), declining to stock path\n", C, F);
+    fprintf(stderr, "LF_ESMC_I4R: unsupported width C=%d F=%d (need multiples of %d), declining unsupported products\n", C, F, step);
   }
 }
 
@@ -627,14 +633,14 @@ inline void ensureInit(int layers, int ffn) {
     for (int l = 0; l < layers; ++l) {
       std::vector<int> alive; alive.reserve(ffn);
       for (int c = 0; c < ffn; ++c) if (mask[(size_t)l * ffn + c] == 0) alive.push_back(c);
-      // Round up to the admitted 128-channel multiple required by IMMA.16864 (K_eff % 128 == 0).
-      const int k128 = ((int)alive.size() + 127) / 128 * 128;
-      if (k128 > 0 && k128 < ffn) {
-        for (int c = 0; c < ffn && (int)alive.size() < k128; ++c) if (mask[(size_t)l * ffn + c] != 0) alive.push_back(c);
-        st.lcomp[l].dev = dev; st.lcomp[l].F_kept = k128;
-        CK(keptMalloc(&st.lcomp[l].idx_dev, (size_t)k128 * sizeof(int)));
-        CK(cudaMemcpy(st.lcomp[l].idx_dev, alive.data(), (size_t)k128 * sizeof(int), cudaMemcpyHostToDevice));
-        keptTot += k128; fullTot += ffn; ++prunedLayers;
+      const int step = widthStep(st);
+      const int keptWidth = ((int)alive.size() + step - 1) / step * step;
+      if (keptWidth > 0 && keptWidth < ffn) {
+        for (int c = 0; c < ffn && (int)alive.size() < keptWidth; ++c) if (mask[(size_t)l * ffn + c] != 0) alive.push_back(c);
+        st.lcomp[l].dev = dev; st.lcomp[l].F_kept = keptWidth;
+        CK(keptMalloc(&st.lcomp[l].idx_dev, (size_t)keptWidth * sizeof(int)));
+        CK(cudaMemcpy(st.lcomp[l].idx_dev, alive.data(), (size_t)keptWidth * sizeof(int), cudaMemcpyHostToDevice));
+        keptTot += keptWidth; fullTot += ffn; ++prunedLayers;
       } else if ((int)alive.size() < ffn) {
         ++skippedLayers;
       }
@@ -718,7 +724,7 @@ inline const WEntry& ensureWeight(const WKey& key, const int* kIdx, const int* n
 inline bool canRunLinear(const signed char* q, const float* sc, int g, int R, int K, int N, int layer,
                          bool& isI4Out, size_t& wNeedOut) {
   State& st = state();
-  if (!st.enabled || R <= 0 || R > 65535 || (K & 127) != 0 || (N & 3) != 0) return false;
+  if (!st.enabled || R <= 0 || R > 65535 || layer < 0 || K % widthStep(st) || (N & 3) != 0) return false;
   isI4Out = (layer < st.splitLayer);
   const WKey key = makeKey(q, sc, g, K, N, layer, 0, isI4Out);
   wNeedOut = 0;
@@ -768,7 +774,8 @@ inline bool canRunFfn(const signed char* q1, const float* sc1, int g1,
                       int* K2eOut = nullptr, int* N2eOut = nullptr, const int** kIdx2Out = nullptr, const int** nIdx2Out = nullptr, int* nh2Out = nullptr) {
   State& st = state();
   if (!st.enabled || R <= 0 || R > 65535 || C <= 0 || F <= 0) return false;
-  if ((C & 127) != 0 || (F & 63) != 0 || (C & 3) != 0) return false;
+  const int step = widthStep(st);
+  if (layer < 0 || C % step || (F & 63) != 0) return false;
   if (st.declineFc2Set && (st.declineFc2Layer == -1 || st.declineFc2Layer == layer)) return false;
   const bool isI4 = (layer < st.splitLayer);
   const WKey k1 = makeKey(q1, sc1, g1, C, 2 * F, layer, 1, isI4);
@@ -777,7 +784,7 @@ inline bool canRunFfn(const signed char* q1, const float* sc1, int g1,
   const int *kIdx1, *nIdx1, *kIdx2, *nIdx2;
   effectiveDims(C, 2 * F, layer, 1, K1e, N1e, kIdx1, nIdx1, nh1);
   effectiveDims(F, C, layer, 2, K2e, N2e, kIdx2, nIdx2, nh2);
-  if ((N1e & 1) != 0 || (N1e >> 1) != K2e || (K2e & 127) != 0 || (K1e & 127) != 0 || (N2e & 3) != 0) return false;
+  if ((N1e & 1) != 0 || (N1e >> 1) != K2e || K2e % step || K1e % step || (N2e & 3) != 0) return false;
   size_t need = scratchBytes;
   if (st.wcache.find(k1) == st.wcache.end()) need += (size_t)N1e * (isI4 ? (size_t)(K1e >> 1) : (size_t)K1e) + (size_t)N1e * sizeof(float);
   if (st.wcache.find(k2) == st.wcache.end()) need += (size_t)N2e * (isI4 ? (size_t)(K2e >> 1) : (size_t)K2e) + (size_t)N2e * sizeof(float);

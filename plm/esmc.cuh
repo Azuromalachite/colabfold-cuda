@@ -1486,7 +1486,7 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
 #if LF_ESMC_I4R_BUILD
     if (esmc_i4r::state().enabled && rows > 0 && rows <= 65535 &&
-        (in & 127) == 0 && (out & 3) == 0 &&
+        in % esmc_i4r::widthStep(esmc_i4r::state()) == 0 && (out & 3) == 0 &&
         w.find("fc1") == std::string::npos && w.find("fc2") == std::string::npos) {
       bool isI4 = false;
       size_t wNeed = 0;
@@ -1948,7 +1948,8 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     layerNorm<half>(x, xnh, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
     bool i4rFfnDone = false;
 #if LF_ESMC_I4R_BUILD
-    if (esmc_i4r::state().enabled && R > 0 && R <= 65535 && (C & 127) == 0 && (e.ffn & 63) == 0) {
+    if (esmc_i4r::state().enabled && R > 0 && R <= 65535 &&
+        C % esmc_i4r::widthStep(esmc_i4r::state()) == 0 && (e.ffn & 63) == 0) {
       const std::string k1 = towerKey(B + "fc1/weights");
       const std::string k2 = towerKey(B + "fc2/weights");
       if (M.isResident(k1) && M.isResident(k2)) {
