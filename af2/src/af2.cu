@@ -105,6 +105,7 @@ inline FILE* processErr() { return stderr; }
 #include "../../cpp/structure.h"
 #include "../../af3/src/profile.cuh"
 #include "../../cpp/featurise/af2_weights.h"   // the weight walk: af3-any-model's checkpoint read as published
+#include "af2_pdb.h"
 // a chain's PDB letter, the page's (shared/af3/structure/pdb.js): upper case, lower case, then digits - it was 'A' + at
 // most 25, so a 27th chain on wrote as Z beside the 26th and every reader merged them (45 copies of 6MRR: 26 chains)
 inline char pdbChain(int k) {
@@ -1316,15 +1317,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       for (size_t k = 0; k < na; ++k) for (int d = 0; d < 3; ++d) pts[k * 3 + d] -= c[d];
       if (passReference.empty()) { passReference = pts; for (int d = 0; d < 3; ++d) passCentre[d] = c[d]; }
       double R[9]; bestRotation(pts, passReference, R);
-      std::string out; char line[128];
+      std::string out;
+      out.reserve(na * 82 + 4);
       for (size_t k = 0; k < na; ++k) {
         int i = which[k].first, a = which[k].second, aa = std::min(std::max(hAatype[i], 0), 20);
         const double* p = &pts[k * 3]; double q[3];
         for (int d = 0; d < 3; ++d) q[d] = R[d * 3] * p[0] + R[d * 3 + 1] * p[1] + R[d * 3 + 2] * p[2] + passCentre[d];
-        snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", (int)k + 1,
-                 strlen(ATOM37[a]) < 4 ? (std::string(" ") + ATOM37[a]).c_str() : ATOM37[a], RESTYPE3[hAatype[i] > 19 ? 20 : aa],
-                 pdbChain(hAsym[i] - hFirstAsym), hRi[i] + 1, q[0], q[1], q[2], 1.0, plddt[i], ATOM37[a][0]);
-        out += line;
+        appendAf2PassPdbAtomLine(out, (int)k + 1, ATOM37[a], RESTYPE3[hAatype[i] > 19 ? 20 : aa],
+                                 pdbChain(hAsym[i] - hFirstAsym), hRi[i] + 1, q[0], q[1], q[2], plddt[i]);
       }
       out += "END\n";
       bool whole = writeWhole(base + "pae-" + id + ".u8", host + at[3], pairs);
@@ -2121,33 +2121,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   const auto modelRi = ri;
   if (M.has("output_residue_index")) ri.assign(M.i("output_residue_index"), M.i("output_residue_index") + L);
   auto formatPdb = [&]() {
-    std::string pdb;
-    pdb.reserve((size_t)L * 8 * 82);
-    int serial = 1;
-    char line[128];
-    for (int i = 0; i < L; ++i) {
-      if (i > 0 && asym[i] != asym[i - 1]) pdb += "TER\n";
-      int aa = std::min(std::max(aatype[i], 0), 20);
-      char chain = pdbChain(asym[i] - firstAsym);     // asym ids count from the first chain's
-      const int resSeq = ri[i] + 1;
-      char resField[16];
-      if (resSeq >= -999 && resSeq <= 9999) snprintf(resField, sizeof resField, "%4d    ", resSeq);
-      else if (resSeq >= -9999 && resSeq <= 99999) snprintf(resField, sizeof resField, "%5d   ", resSeq);
-      else snprintf(resField, sizeof resField, "%5d   ", ((resSeq % 100000) + 100000) % 100000);
-      for (int a = 0; a < 37; ++a) {
-        if (mask37[aa * 37 + a] == 0) continue;
-        const float* p = &pos[((size_t)i * 37 + a) * 3];
-        const int s = (serial++) % 100000;
-        const int n = snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%s%8.3f%8.3f%8.3f%6.2f%6.2f           %c\n",
-                               s, strlen(ATOM37[a]) < 4 ? (std::string(" ") + ATOM37[a]).c_str() : ATOM37[a],
-                               RESTYPE3[aatype[i] > 19 ? 20 : aa], chain, resField,
-                               p[0], p[1], p[2], 1.0, plddt[i], ATOM37[a][0]);
-        pdb.append(line, (size_t)n);
-      }
-    }
-    if (L > 0) pdb += "TER\n";
-    pdb += "END\n";
-    return pdb;
+    return formatAf2Pdb(L, asym.data(), firstAsym, aatype.data(), ri.data(), mask37, pos.data(), plddt.data(),
+                        ATOM37, RESTYPE3, pdbChain);
   };
   std::string pdbText;
   if (cifPath(out)) {
