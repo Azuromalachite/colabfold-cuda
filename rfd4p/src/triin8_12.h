@@ -10,6 +10,12 @@
 #ifndef LF_RFD4P_TRIIN8
 #define LF_RFD4P_TRIIN8 0
 #endif
+#ifndef LF_RFD4P_TRIIN8_MX8_96
+#define LF_RFD4P_TRIIN8_MX8_96 0
+#endif
+#if LF_RFD4P_TRIIN8_MX8_96 < 0 || LF_RFD4P_TRIIN8_MX8_96 > 1
+#error "LF_RFD4P_TRIIN8_MX8_96 must be 0 or 1"
+#endif
 #ifndef LF_RFD4P_PAIRTR_3C_SM12
 #define LF_RFD4P_PAIRTR_3C_SM12 0
 #endif
