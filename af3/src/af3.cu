@@ -1041,7 +1041,9 @@ static int foldMain(int argc, char** argv) {
     th16_sm86::r8 = m == "openbind0" && proc().noFp8 && proc().approx == 2 && ccOf() == 86 && gemm16Sms() == 82;
 #endif
 #if LF_ORBIT_AGG90 && !defined(LF_BUILD_NO_H90_ATTN)
-    orbit90::model = m == "openbind0" && proc().fp8Asked && fp8Asked90() && approxAllowed(2);
+    orbit90::model = (m == "openbind0" || m == "boltz2" || m == "protenix2" ||
+                      m == "chai1" || m == "mol1") &&
+                     !proc().f32 && approxAllowed(2);
 #endif
 #if LF_OB0_CONF16
     OB0_CONF16_MODEL = m == "openbind0";

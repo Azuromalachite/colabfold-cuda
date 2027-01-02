@@ -1,5 +1,5 @@
-// ORBIT C403 on the split driver. Only the five-sample OpenBind-0 FP8
-// denoiser can select this experiment. Keep the stock path everywhere else.
+// Fused encoder projection + token aggregation on Hopper (sm_90a).
+// Eligible five-sample non-chiral 200-step denoisers (16-bit and 8-bit) can select it.
 #pragma once
 #ifndef LF_ORBIT_AGG90
 #define LF_ORBIT_AGG90 0
