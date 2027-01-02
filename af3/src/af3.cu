@@ -1012,7 +1012,8 @@ static int foldMain(int argc, char** argv) {
     // even on a different bundle or a server job requesting another mode.
     const int fg64Bit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     fg2r64Dense16Job = (LF_FG2R64_40K_DENSE16 & fg64Bit) && launchWorld == 1 && fast &&
-                       !proc().f32 && !proc().fp8Asked && proc().approx == 2 && !sparseAllowed() && ccOf() == 80;
+                       !proc().f32 && !proc().fp8Asked && proc().approx == 2 && !sparseAllowed() && ccOf() == 80 &&
+                       (!fg2r64Dense16Auto || gemm16Sms() == 108);
 #endif
 #if LF_FG2R64_L2_SM12 == 1 || LF_FG2R64_L2_SM12 == 2
     // Reset on every job, including unnamed bundles and the next request in a server.
