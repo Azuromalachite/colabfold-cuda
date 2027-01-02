@@ -6728,11 +6728,24 @@ inline std::string qkvgWeightV512(const std::string& pre, int C, int Wd) {
     std::string base = qkvgWeight(pre, C, Wd, false);
     const half* src = Wh(base);
     const size_t total = (size_t)C * 4 * Wd;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    CK(cudaStreamIsCapturing(STREAM, &cap));
-    half* d = cap == cudaStreamCaptureStatusNone ? poolAllocT<half>(total) : dallocT<half>(total);
-    if (cap == cudaStreamCaptureStatusNone) WH_POOL.insert(d);
-    scaleQkvgV512K<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd);
+    const bool cap = capturingNow();
+    half* d = nullptr;
+    if (cap) {
+      static LF_TLS cudaStream_t side = nullptr;
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+      CK(cudaThreadExchangeStreamCaptureMode(&mode));
+      if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+      d = dallocT<half>(total);
+      scaleQkvgV512K<<<blocks(total), 256, 0, side>>>(src, d, C, Wd);
+      CK(cudaGetLastError());
+      CK(cudaStreamSynchronize(side));
+      CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    } else {
+      d = poolAllocT<half>(total);
+      WH_POOL.insert(d);
+      scaleQkvgV512K<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd);
+      pdlMarkPack();
+    }
     WLEN[key] = total;
     WH[key] = d;
   }
