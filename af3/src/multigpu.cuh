@@ -99,7 +99,25 @@ inline void barrier() {
 // CUDA_VISIBLE_DEVICES's entries where it is set, else the driver's /proc entries, else its device files
 inline int visibleGpus() {
   if (const char* v = getenv("CUDA_VISIBLE_DEVICES")) {
-    int k = 0; for (const char* s = v; *s; ++s) if (*s != ',' && (s == v || s[-1] == ',')) ++k;
+    int k = 0;
+    const char* s = v;
+    while (*s) {
+      while (*s == ' ' || *s == '\t') ++s;
+      const char* beg = s;
+      while (*s && *s != ',') ++s;
+      const char* end = s;
+      while (end > beg && (end[-1] == ' ' || end[-1] == '\t')) --end;
+      const size_t len = (size_t)(end - beg);
+      if (!len) break;
+      bool valid = (len > 4 && (!strncmp(beg, "GPU-", 4) || !strncmp(beg, "MIG-", 4)));
+      if (!valid) {
+        valid = true;
+        for (size_t i = 0; i < len; ++i) if (beg[i] < '0' || beg[i] > '9') { valid = false; break; }
+      }
+      if (!valid) break;
+      ++k;
+      if (*s == ',') ++s;
+    }
     return k;
   }
   int k = 0;
