@@ -7397,10 +7397,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #elif LF_MPFA12_SM12
   constexpr bool mx8FuseBias = false;  // MPFA can still use the separately prepared bias.
 #endif
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+  const bool qk32CompactCtx =
+      LF_GRID_DIRECT && std::is_same_v<T, half> && std::is_same_v<P16, __nv_bfloat16> &&
+      !f8w12Active && !rawBias && !gFused && !anyFused80 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
+      !hasW(pre + ".outputProjectionBias") && MASK_ALL_ONES && !FLASH_QHI && !flashRegStaged() &&
+      !fp8Phase90() && D == 64 && heads == 4 && C == 256 && Wd == 256 &&
+      n >= fg2r64_sm12::BK32_MIN_N && (size_t)n >= flashGrid2RDirectMinRows(n, heads, D) &&
+      (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair);
+#else
+  constexpr bool qk32CompactCtx = false;
+#endif
   if constexpr (std::is_same_v<T, half>) {
     mx8PairIn = !f8w12Active && !rawBias && !gFused && !anyFused80 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
-                mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs);
+                mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs, qk32CompactCtx && !shortPair(pairs, C));
   }
 #else
   constexpr bool mx8PairIn = false;
@@ -8586,6 +8597,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             return true;
           };
 #endif
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+          bool qk32CompactMade = false;
+          const bool qk32AllowNow = qk32CompactCtx && r0 == 0 && rows == (size_t)n && !wide8 &&
+                                    (stride & 7) == 0 && stride >= n &&
+                                    ((((uintptr_t)qkvgOut | (uintptr_t)bias) & 15u) == 0);
+#endif
 #if LF_MXFP8_GRID_BIAS_SM12
           if (mx8FuseBias && r0 == 0) {
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
@@ -8599,9 +8616,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             }
             if (!made)
 #endif
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+            made = mx8g12::runGridInPairBias(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                             Wh(qkvg), gateBias, qkvgOut, Wh(pre + ".pairBiasProjection"), bias,
+                                             heads, stride, tr && swapBias, LOG2E, n, rows, C, Wd, tr,
+#if LF_MOL1_F8L128_SM12
+                                             nullptr,
+#endif
+                                             qk32AllowNow, &qk32CompactMade);
+#else
             made = mx8g12::runGridInPairBias(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
                                              Wh(qkvg), gateBias, qkvgOut, Wh(pre + ".pairBiasProjection"), bias,
                                              heads, stride, tr && swapBias, LOG2E, n, rows, C, Wd, tr);
+#endif
             if (!made) {
               emitFallbackBias();
               mx8FuseBias = false;
@@ -8619,9 +8646,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             }
             if (!made)
 #endif
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+            made = mx8g12::runGridInPair(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                         Wh(qkvg), gateBias, qkvgOut, n, r0, rows, C, Wd, tr,
+#if LF_MOL1_F8L128_SM12
+                                         nullptr,
+#endif
+                                         heads, qk32AllowNow, &qk32CompactMade);
+#else
             made = mx8g12::runGridInPair(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
                                          Wh(qkvg), gateBias, qkvgOut, n, r0, rows, C, Wd, tr);
+#endif
           }
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+          fl90::QK32_COMPACT_WRITTEN = made && qk32CompactMade;
+          fl90::QK32_ATTN = made && lfmath::allowApprox() && approxAllowed(2) && D == 64 && heads == 4 && live::isQk32Layer(pre);
+#endif
           }
           if (!made) {
             T* g = scratch<T>("grid.act", prs * C);
@@ -8695,11 +8735,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
 #endif
     }
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+    struct Qk32ScopeReset {
+      ~Qk32ScopeReset() {
+        fl90::QK32_COMPACT_WRITTEN = false;
+        fl90::QK32_ATTN = false;
+      }
+    } qk32ResetGuard;
+#endif
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = trOutWhole || trOutChunk;
       if (!wide8 && PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
         const bool gridOut8 = fp8Phase90();
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+        if (fl90::QK32_COMPACT_WRITTEN && gridOut8 && g256K8 && !m)
+          lfFailJob("qk32-compact: unexpected gridOut8 consumer for " + pre);
+#endif
         if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX &&
             (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok)) {
           // Chai-1 reaches the E4M3 ceiling at 8 above ~500 tokens (H100A 8a82e3a); use 4 for Chai-1, 8 elsewhere.
@@ -9121,6 +9173,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             }
 #else
             directDone = flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut);
+#endif
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+            if (fl90::QK32_COMPACT_WRITTEN && !directDone)
+              lfFailJob("qk32-compact: direct attention refused compacted buffer for " + pre);
 #endif
 #if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
             seer_sm89::clearFused();

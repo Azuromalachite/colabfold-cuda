@@ -29,6 +29,9 @@
 #ifndef LF_FG2R64_RR_SM12
 #define LF_FG2R64_RR_SM12 0
 #endif
+#ifndef LF_CHAI_QK32_SM12
+#define LF_CHAI_QK32_SM12 0
+#endif
 
 #if LF_FG2R64_SM12
 #include <cstddef>
@@ -90,6 +93,20 @@ LF_SM120_ACTION(void launchHalf(bool spec, bool allowBk32,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                 int sw, cudaStream_t stream));
+
+#if LF_CHAI_QK32_SM12
+LF_SM120_ACTION(void launchBf16Qk32(bool allowBk32,
+                const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                int n, int heads, float scale, const float* qBias, size_t rows,
+                size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                int sw, cudaStream_t stream));
+
+LF_SM120_ACTION(void launchBf16Qk32Compact(bool allowBk32,
+                const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                int n, int heads, float scale, const float* qBias, size_t rows,
+                size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                int sw, cudaStream_t stream));
+#endif
 
 LF_SM120_ACTION(void launchBf16(bool allowBk32,
                 const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,

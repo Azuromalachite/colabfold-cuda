@@ -668,7 +668,11 @@ mx8GridInGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_constant_
   constexpr int LDO = 72;
   half* Os = reinterpret_cast<half*>(sg) + (size_t)warp * (16 * LDO);
   const int c8 = (lane & 7) * 8, rL = lane >> 3;
+#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+  const int gateStart = N - Wd;
+#else
   const int gateStart = 3 * Wd;
+#endif
   const bool hasGB = (gateBias != nullptr) && (cBase + 64 > gateStart);
   bool badEpi = false;
 
@@ -1182,7 +1186,11 @@ mx8GridIn1P256K(const __grid_constant__ CUtensorMap tmW,
 
   const int rB0 = wn * WN + g;
   uint32_t sBReg[NT];
+#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+  const int gateStart = N - Wd;
+#else
   const int gateStart = 3 * Wd;
+#endif
   bool badEpi = false;
 
   for (int t64 = 0; t64 < nt64; ++t64) {
@@ -3167,7 +3175,11 @@ bool launchGridInPair1P256(bool tr, const void* pairP16, const float* lnScale, c
                            const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
   if (!ready1P256 || !tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut) return false;
-  if (n <= 0 || Wd <= 0 || N <= 0 || 4 * Wd != N || (N & 31) != 0) return false;
+#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+  if (n <= 0 || Wd <= 0 || N <= 0 || (N != 4 * Wd && !(Wd == 256 && N == 768)) || (N & 31) != 0) return false;
+#else
+  if (n <= 0 || Wd <= 0 || N <= 0 || N != 4 * Wd || (N & 31) != 0) return false;
+#endif
   if ((((uintptr_t)qkvgOut) & 15u) != 0) return false;
   const size_t prs = rows * (size_t)n;
   if (prs == 0) return true;
@@ -3432,7 +3444,11 @@ bool launchGridInPairBias1P256(bool tr, const void* pairP16, const float* lnScal
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
   if (!ready1P256 || !tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut || !wbT || !biasOut) return false;
-  if (heads <= 0 || heads > 8 || n <= 0 || Wd <= 0 || N <= 0 || 4 * Wd != N || (N & 31) != 0) return false;
+#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+  if (heads <= 0 || heads > 8 || n <= 0 || Wd <= 0 || N <= 0 || (N != 4 * Wd && !(Wd == 256 && N == 768)) || (N & 31) != 0) return false;
+#else
+  if (heads <= 0 || heads > 8 || n <= 0 || Wd <= 0 || N <= 0 || N != 4 * Wd || (N & 31) != 0) return false;
+#endif
   if (biasStride < n || (biasStride & 7) != 0) return false;
   if ((((uintptr_t)qkvgOut | (uintptr_t)biasOut) & 15u) != 0) return false;
   const size_t prs = (size_t)n * (size_t)n;

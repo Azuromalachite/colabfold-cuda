@@ -43,8 +43,14 @@ inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_
 inline LF_TLS int SP_PASS = 0;
 inline LF_TLS int SP_NBLKS = 48;
 #endif
+#ifndef LF_CHAI_QK32_SM12
+#define LF_CHAI_QK32_SM12 0
+#endif
 #if LF_BILINEAR_QK_D32_ANY
 inline LF_TLS bool QK32_ATTN = false;
+#if LF_CHAI_QK32_SM12
+inline LF_TLS bool QK32_COMPACT_WRITTEN = false;
+#endif
 #endif
 #ifndef LF_ROWCOL8
 #define LF_ROWCOL8 1
