@@ -162,8 +162,8 @@ opmPackLRMx8K(const half* __restrict__ L, const half* __restrict__ R,
   const int ib = tok >> 4, il = tok & 15;
   const int jb = tok >> 2, jl = tok & 3;
   bool bad = false;
-#pragma unroll
   const int swq = (lane >> 3) & 3;
+#pragma unroll
   for (int ch = wloc; ch < 32; ch += 4) {
     const int col2 = (ch >> 1) ^ swq, sub = ch & 1;
     const float f0 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 0][col2])[sub]);
@@ -233,9 +233,7 @@ opmPackLRH16K(const half* __restrict__ L, const half* __restrict__ R,
     const int s = s0 + sr;
     const uint4 v = (s < S) ? *reinterpret_cast<const uint4*>(srcBase + (size_t)s * sStride + c8)
                             : make_uint4(0u, 0u, 0u, 0u);
-    const int q = (sr >> 5) & 3, cb = c8 >> 1;
-    sm[side][sr][(cb + 0) ^ q] = v.x; sm[side][sr][(cb + 1) ^ q] = v.y;
-    sm[side][sr][(cb + 2) ^ q] = v.z; sm[side][sr][(cb + 3) ^ q] = v.w;
+    *reinterpret_cast<uint4*>(&sm[side][sr][c8]) = v;
   }
   __syncthreads();
   const float sc = side == 0 ? scL : scR;
@@ -1204,15 +1202,17 @@ opmPackLRWideMx8K(const half* L, const half* R,
     const int s = s0 + sr;
     const uint4 v = (s < S) ? *reinterpret_cast<const uint4*>(srcBase + (size_t)s * sStride + c8)
                             : make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(&sm[side][sr][c8]) = v;
+    const int q = (sr >> 5) & 3, cb = c8 >> 1;
+    sm[side][sr][(cb + 0) ^ q] = v.x; sm[side][sr][(cb + 1) ^ q] = v.y;
+    sm[side][sr][(cb + 2) ^ q] = v.z; sm[side][sr][(cb + 3) ^ q] = v.w;
   }
   __syncthreads();
 
   const int ib = tok >> 4, il = tok & 15;
   const int jb = tok >> 2, jl = tok & 3;
   bool bad = false;
-#pragma unroll
   const int swq = (lane >> 3) & 3;
+#pragma unroll
   for (int ch = wloc; ch < 32; ch += 4) {
     const int col2 = (ch >> 1) ^ swq, sub = ch & 1;
     const float f0 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 0][col2])[sub]);
