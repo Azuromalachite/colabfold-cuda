@@ -1047,7 +1047,21 @@ class IntegrateOmmLangevinMiddleKernel : public KernelImpl {
 public:
     static std::string Name() { return "IntegrateOmmLangevinMiddle"; }
     IntegrateOmmLangevinMiddleKernel(std::string name, const Platform& platform, CudaContext& cu) : KernelImpl(name, platform), cu(cu) {}
-    ~IntegrateOmmLangevinMiddleKernel() { ctxGuard.enter(cu); shared->prevSet = false; shared->evPrev = nullptr; if (evPrev) cudaEventDestroy(evPrev); for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); for (void* p : {(void*)nhState, (void*)keBins, (void*)baroS, (void*)baroMol, (void*)baroOrder, (void*)baroCentre, (void*)baroInv, (void*)baroF, (void*)baroG}) if (p) cudaFree(p); for (void* p : bigMem) cudaFree(p); nat.release(); }
+    ~IntegrateOmmLangevinMiddleKernel() {
+        ctxGuard.enter(cu);
+        shared->prevSet = false; shared->evPrev = nullptr;
+        if (evPrev) cudaEventDestroy(evPrev);
+        for (auto& [len, g] : graphs) cudaGraphExecDestroy(g);
+        for (void* p : {(void*)units, (void*)invm, (void*)internal, (void*)stepCount, (void*)ke,
+                        (void*)ctxStep, (void*)mom, (void*)momBins, (void*)nhState, (void*)keBins,
+                        (void*)baroS, (void*)baroMol, (void*)baroOrder, (void*)baroCentre,
+                        (void*)baroInv, (void*)baroF, (void*)baroG})
+            if (p) cudaFree(p);
+        for (void* p : bigMem) cudaFree(p);
+        nat.release();
+        // CudaQueue(CUstream) borrows the caller's stream. Keep it blocking for legacy-stream ordering.
+        if (gs) cudaStreamDestroy(gs);
+    }
     void initialize(const System& system, const OmmLangevinMiddleIntegrator& integ);
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
