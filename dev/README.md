@@ -465,6 +465,12 @@ In mirrored warm runs the Protenix-2 trunk went from 626.6 to 620.7 ms
 and the whole job from 687.5 to 682.4 ms. At 933 tokens the trunk went
 from 3,678 to 3,665 ms. Chai-1 saved 0.64% at 394 tokens.
 
+All inputs here were single sequences without alignments. On the 76-token
+Protenix-2 control, the two outputs matched exactly but neither kernel
+launched. At 238 tokens the default launched `grid16_80` 209 times and
+`gridwa` zero times. Check both arms' counts before treating a matching
+file as evidence about the changed path.
+
 Each default run reproduced its own file at the same seed. The distances
 measure sensitivity to the switch. Judging accuracy takes scored targets
 and paired seeds. [The earlier L40S comparison](https://github.com/sokrypton/colabfold-agents/issues/8#issuecomment-8168768052)
