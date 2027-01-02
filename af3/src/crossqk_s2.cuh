@@ -411,9 +411,8 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
   const int tid = (int)threadIdx.x;
   __shared__ float sGq[32][33], sGk[32][33], sL[32][33], sLi[32][33], sV[32][33];
   __shared__ float sD[32], sD2[32];
-  __shared__ int sIdx[32], sBad;
-  if (tid == 0) sBad = (rank <= 0 || rank > 16) ? 1 : 0;
-  __syncthreads();
+  __shared__ int sIdx[32];
+  const int initBad = (rank <= 0 || rank > 16) ? 1 : 0;
 
   auto writeIdentity = [&]() {
     if (tid < 512) {
@@ -422,7 +421,7 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
       Thead[(size_t)(heads + h) * 512u + tid] = (c < rank && c == j) ? 1.f : 0.f;
     }
   };
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(initBad)) { writeIdentity(); return; }
 
   const float* gqPtr = Ghead + (size_t)h * 1024u;
   const float* gkPtr = Ghead + (size_t)(heads + h) * 1024u;
@@ -434,9 +433,9 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
     sGq[r][c] = qv; sGk[r][c] = kv;
     if (!isfinite(qv) || !isfinite(kv)) redBad = 1;
   }
-  if (redBad) atomicOr(&sBad, 1);
   __syncthreads();
 
+  int trBad = redBad;
   if (tid < 32) {
     float trQ = sGq[tid][tid], trK = sGk[tid][tid];
     for (int o = 16; o > 0; o >>= 1) {
@@ -445,43 +444,41 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
     }
     if (tid == 0) {
       sD[0] = trQ;
-      if (!isfinite(trQ) || !isfinite(trK) || trQ <= 1e-12f || trK <= 1e-12f) atomicOr(&sBad, 1);
+      if (!isfinite(trQ) || !isfinite(trK) || trQ <= 1e-12f || trK <= 1e-12f) trBad = 1;
     }
   }
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(trBad)) { writeIdentity(); return; }
 
   if (mode == 2) {
     crossqk_sm80::jacobiEigh32Fast(sGk, sV, tid);
+    int badEv = 0;
     if (tid == 0) {
-      int badEv = 0;
       for (int i = 0; i < 32; ++i) { sD[i] = sGk[i][i]; sIdx[i] = i; if (!isfinite(sD[i])) badEv = 1; }
-      if (badEv) atomicOr(&sBad, 1);
       for (int i = 0; i < 31; ++i) {
         int best = i; float bv = sD[sIdx[i]];
         for (int j = i + 1; j < 32; ++j) { float v = sD[sIdx[j]]; if (v > bv) { bv = v; best = j; } }
         int t = sIdx[i]; sIdx[i] = sIdx[best]; sIdx[best] = t;
       }
     }
-    __syncthreads();
-    if (sBad) { writeIdentity(); return; }
+    if (__syncthreads_or(badEv)) { writeIdentity(); return; }
+    int badOut = 0;
     if (tid < 512) {
       const int c = tid >> 4, j = tid & 15;
       float av = 0.f, bv = 0.f;
       if (j < rank) {
         const float w = sV[c][sIdx[j]];
         av = w * scaleLog2e; bv = w;
-        if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) atomicOr(&sBad, 1);
+        if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) badOut = 1;
       }
       Thead[(size_t)h * 512u + tid] = av;
       Thead[(size_t)(heads + h) * 512u + tid] = bv;
     }
-    __syncthreads();
-    if (sBad) writeIdentity();
+    if (__syncthreads_or(badOut)) writeIdentity();
     return;
   }
 
   const float trQ = sD[0];
+  int cholBad = 0;
   if (tid < 32) {
     const int i = tid;
     const float lam = fmaxf(eps * trQ / 32.f, 1e-12f);
@@ -493,6 +490,7 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
     int badChol = 0;
     for (int k = 0; k < 32; ++k) {
       const float d = sL[k][k];
+      __syncwarp();
       if (!isfinite(d) || d <= 0.f) { badChol = 1; break; }
       const float invD = rsqrtf(d);
       if (i == k) sL[k][k] = d * invD;
@@ -504,7 +502,7 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
       }
       __syncwarp();
     }
-    if (badChol) { if (i == 0) atomicOr(&sBad, 1); }
+    if (badChol) { cholBad = 1; }
     else {
       int badInv = 0;
       for (int r = i; r < 32; ++r) {
@@ -515,11 +513,10 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
         if (!isfinite(diag) || diag <= 0.f || !isfinite(v)) badInv = 1;
         sLi[r][i] = v;
       }
-      if (badInv) atomicOr(&sBad, 1);
+      if (badInv) cholBad = 1;
     }
   }
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(cholBad)) { writeIdentity(); return; }
 
   for (int idx = tid; idx < 1024; idx += 512) {
     const int r = idx >> 5, c = idx & 31;
@@ -542,15 +539,12 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
     sGq[r][c] = sv;
     if (!isfinite(sv)) symBad = 1;
   }
-  if (symBad) atomicOr(&sBad, 1);
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(symBad)) { writeIdentity(); return; }
 
   crossqk_sm80::jacobiEigh32Fast(sGq, sV, tid);
+  int badEv = 0;
   if (tid == 0) {
-    int badEv = 0;
     for (int i = 0; i < 32; ++i) { sD[i] = sGq[i][i]; sIdx[i] = i; if (!isfinite(sD[i])) badEv = 1; }
-    if (badEv) atomicOr(&sBad, 1);
     for (int i = 0; i < 31; ++i) {
       int best = i; float bv = sD[sIdx[i]];
       for (int j = i + 1; j < 32; ++j) { float v = sD[sIdx[j]]; if (v > bv) { bv = v; best = j; } }
@@ -564,9 +558,9 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
       sD[j] = rt; sD2[j] = 1.f / rt;
     }
   }
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(badEv)) { writeIdentity(); return; }
 
+  int badOut = 0;
   if (tid < 512) {
     const int c = tid >> 4, j = tid & 15;
     float av = 0.f, bv = 0.f;
@@ -577,13 +571,12 @@ crossQkSolveBasisS2K(const float* __restrict__ Ghead, float* __restrict__ Thead,
       for (int k = 0; k <= c; ++k) sb += sL[c][k] * sV[k][col];
       av = sa * sD[j] * scaleLog2e;
       bv = sb * sD2[j];
-      if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) atomicOr(&sBad, 1);
+      if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) badOut = 1;
     }
     Thead[(size_t)h * 512u + tid] = av;
     Thead[(size_t)(heads + h) * 512u + tid] = bv;
   }
-  __syncthreads();
-  if (sBad) writeIdentity();
+  if (__syncthreads_or(badOut)) writeIdentity();
 #else
   (void)Ghead; (void)Thead; (void)heads; (void)scaleLog2e; (void)mode; (void)rank; (void)eps;
   __trap();

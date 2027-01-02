@@ -458,14 +458,13 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
   __shared__ float sD[32];
   __shared__ float sD2[32];
   __shared__ int sIdx[32];
-  __shared__ int sBad;
+  int initBad = 0;
 
   if (tid < 32) {
     int bAny = badP[h * detail::G_SPLITS + tid];
     for (int off = 16; off > 0; off >>= 1) bAny |= __shfl_xor_sync(~0u, bAny, off);
-    if (tid == 0) sBad = (ms <= 0 || rank <= 0 || rank > 16 || bAny != 0) ? 1 : 0;
+    if (tid == 0) initBad = (ms <= 0 || rank <= 0 || rank > 16 || bAny != 0) ? 1 : 0;
   }
-  __syncthreads();
 
   auto writeIdentity = [&]() {
     if (tid < 512) {
@@ -478,7 +477,7 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
     }
   };
 
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(initBad)) { writeIdentity(); return; }
 
   const float invMs = 1.f / (float)ms;
   int redBad = 0;
@@ -497,9 +496,9 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
     sGk[r][c] = sk;
     if (!isfinite(sq) || !isfinite(sk)) redBad = 1;
   }
-  if (redBad) atomicOr(&sBad, 1);
   __syncthreads();
 
+  int trBad = redBad;
   if (tid < 32) {
     float trQ = sGq[tid][tid];
     float trK = sGk[tid][tid];
@@ -509,11 +508,10 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
     }
     if (tid == 0) {
       sD[0] = trQ;
-      if (!isfinite(trQ) || !isfinite(trK) || trQ <= 1e-12f || trK <= 1e-12f) atomicOr(&sBad, 1);
+      if (!isfinite(trQ) || !isfinite(trK) || trQ <= 1e-12f || trK <= 1e-12f) trBad = 1;
     }
   }
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(trBad)) { writeIdentity(); return; }
 
   // Symmetrize both Gram matrices using sL/sLi as scratch.
   for (int idx = tid; idx < 1024; idx += 512) {
@@ -533,14 +531,13 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
 
   if (mode == 2) {
     jacobiEigh32Fast(sGk, sV, tid);
+    int badEv = 0;
     if (tid == 0) {
-      int badEv = 0;
       for (int i = 0; i < 32; ++i) {
         sD[i] = sGk[i][i];
         sIdx[i] = i;
         if (!isfinite(sD[i])) badEv = 1;
       }
-      if (badEv) atomicOr(&sBad, 1);
       for (int i = 0; i < 31; ++i) {
         int best = i;
         float bv = sD[sIdx[i]];
@@ -551,8 +548,8 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
         const int t = sIdx[i]; sIdx[i] = sIdx[best]; sIdx[best] = t;
       }
     }
-    __syncthreads();
-    if (sBad) { writeIdentity(); return; }
+    if (__syncthreads_or(badEv)) { writeIdentity(); return; }
+    int badOut = 0;
     if (tid < 512) {
       const int j = tid >> 5;
       const int c = tid & 31;
@@ -561,18 +558,18 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
         const float w = sV[c][sIdx[j]];
         av = w * qScaleLog2e;
         bv = w;
-        if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) atomicOr(&sBad, 1);
+        if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) badOut = 1;
       }
       atOut[(size_t)h * 512 + tid] = __float2half_rn(av);
       btOut[(size_t)h * 512 + tid] = __float2half_rn(bv);
     }
-    __syncthreads();
-    if (sBad) writeIdentity();
+    if (__syncthreads_or(badOut)) writeIdentity();
     return;
   }
 
   // Mode 1: Balanced KQ-SVD via Cholesky G_{Q,lam} = L L^T + single 512t Jacobi eigh on S = L^T G_K L.
   const float trQ = sD[0];
+  int cholBad = 0;
   if (tid < 32) {
     const int i = tid;
     const float lam = fmaxf(eps * trQ / 32.f, 1e-12f);
@@ -584,6 +581,7 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
     int badChol = 0;
     for (int k = 0; k < 32; ++k) {
       const float d = sL[k][k];
+      __syncwarp();
       if (!isfinite(d) || d <= 0.f) {
         badChol = 1;
         break;
@@ -599,7 +597,7 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
       __syncwarp();
     }
     if (badChol) {
-      if (i == 0) atomicOr(&sBad, 1);
+      cholBad = 1;
     } else {
       int badInv = 0;
       for (int r = i; r < 32; ++r) {
@@ -610,11 +608,10 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
         if (!isfinite(diag) || diag <= 0.f || !isfinite(v)) badInv = 1;
         sLi[r][i] = v;
       }
-      if (badInv) atomicOr(&sBad, 1);
+      if (badInv) cholBad = 1;
     }
   }
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(cholBad)) { writeIdentity(); return; }
 
   // S_chol = L^T * G_K * L -> sGq (via sV and sGk).
   for (int idx = tid; idx < 1024; idx += 512) {
@@ -641,20 +638,17 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
     sGq[r][c] = sv;
     if (!isfinite(sv)) symBad = 1;
   }
-  if (symBad) atomicOr(&sBad, 1);
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(symBad)) { writeIdentity(); return; }
 
   // Single 512t Jacobi eigh on S_chol -> sV = U, sGq[i][i] = sigma_i^2.
   jacobiEigh32Fast(sGq, sV, tid);
+  int badEv = 0;
   if (tid == 0) {
-    int badEv = 0;
     for (int i = 0; i < 32; ++i) {
       sD[i] = sGq[i][i];
       sIdx[i] = i;
       if (!isfinite(sD[i])) badEv = 1;
     }
-    if (badEv) atomicOr(&sBad, 1);
     for (int i = 0; i < 31; ++i) {
       int best = i;
       float bv = sD[sIdx[i]];
@@ -673,11 +667,11 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
       sD2[j] = 1.f / rt;
     }
   }
-  __syncthreads();
-  if (sBad) { writeIdentity(); return; }
+  if (__syncthreads_or(badEv)) { writeIdentity(); return; }
 
   // A = L^{-T} * U_r * diag(sqrt(sigma_r))  (stored transposed [16][32], pre-scaled by qScaleLog2e)
   // B = L      * U_r * diag(1/sqrt(sigma_r)) (stored transposed [16][32])
+  int badOut = 0;
   if (tid < 512) {
     const int j = tid >> 5;
     const int c = tid & 31;
@@ -689,13 +683,12 @@ crossQkGramBasisK(const float* __restrict__ gramP, const int* __restrict__ badP,
       for (int k = 0; k <= c; ++k) sb += sL[c][k] * sV[k][col];
       av = sa * sD[j] * qScaleLog2e;
       bv = sb * sD2[j];
-      if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) atomicOr(&sBad, 1);
+      if (!isfinite(av) || !isfinite(bv) || fabsf(av) > 60000.f || fabsf(bv) > 60000.f) badOut = 1;
     }
     atOut[(size_t)h * 512 + tid] = __float2half_rn(av);
     btOut[(size_t)h * 512 + tid] = __float2half_rn(bv);
   }
-  __syncthreads();
-  if (sBad) writeIdentity();
+  if (__syncthreads_or(badOut)) writeIdentity();
 #else
   (void)gramP; (void)badP; (void)atOut; (void)btOut; (void)n; (void)rowsTotal;
   (void)qScaleLog2e; (void)mode; (void)rank; (void)eps;
