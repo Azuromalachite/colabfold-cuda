@@ -71,7 +71,7 @@ inline const uint16_t* packedWeights(const std::string& key, const half* W1, con
 
 // Probe readiness once at load (and re-warm packed weights after any FORGET_HOOKS cache clear
 // before CUDA graph capture) so cold, --serve, eager, capture, and replay are always identical.
-inline void prepare() {
+inline void prepare(const std::string& model = "") {
   if (hopperKernels() || !bf16Kernels() || (int8Asked() && smHolds(3, ti8f::smem()))) return;
 #if LF_TRANS_WIDE_ADA
   if (trans_wide_ada::enabled()) return;
@@ -92,6 +92,9 @@ inline void prepare() {
     if (w1 % 512u != 0) continue;
     const int I = (int)(w1 / 512u);
     if (I < 16 || (I & 15) != 0 || w2 != (size_t)I * 256u) continue;
+#if LF_MXFP8_WIDE_SM12 && LF_MXFP8_WIDE256_SM12 && defined(LF_AF3_MAIN_TU)
+    if (!lastTrunkTransition(pre) && mx8w12::covers256(pre, I, model)) continue;
+#endif
     // (asked only for a transition of this width: a build for narrow models has no such kernel, and its ready() stops)
     if (!ensureReady()) return;
     packedWeights(pre, Wh(n1), outWeight(n2), I);

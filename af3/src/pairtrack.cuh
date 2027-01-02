@@ -5928,7 +5928,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           if (pad) biasFromRawRowsK<half, true><<<grid, 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads, tr && swapBias, LOG2E);
           else biasFromRawRowsK<half><<<grid, 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads, tr && swapBias, LOG2E);
         }
-      } else if (!g128I8) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
+      } else if (!g128I8 && n < stride) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
       size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
