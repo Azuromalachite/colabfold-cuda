@@ -468,7 +468,7 @@ inline int tri8PadLp(int L, int Lp) {
   return Lp;
 }
 #ifndef LF_EF2_LPPAD_SM12
-#define LF_EF2_LPPAD_SM12 0
+#define LF_EF2_LPPAD_SM12 1
 #endif
 #if LF_EF2_LPPAD_SM12 != 0 && LF_EF2_LPPAD_SM12 != 1
 #error "LF_EF2_LPPAD_SM12 must be 0 or 1"
