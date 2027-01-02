@@ -9,7 +9,7 @@ following are verified unchanged since the dependency list was recorded:
     dependency) and every -I/-isystem/-iquote/CPATH search directory (so any newly added
     shadowing header or deleted file immediately forces a fresh `nvcc -M`)
   - every file in the recorded dependency list: regular file present, size and mtime_ns
-    unchanged (or, if size/mtime moved or the file was modified recently, exact SHA-256
+    unchanged (or, if size/mtime moved or mtime/ctime is recent, exact SHA-256
     verified identical — handling touched-but-equal files without invoking `nvcc -M`)
 
 Any mismatch, missing file, new directory entry, options-file flag, or error returns
@@ -149,7 +149,7 @@ def _collect_watch_dirs(file_paths, argv, env):
                 real_roots.append((r, os.path.realpath(r)))
             except OSError:
                 pass
-    if len(real_roots) > 1:
+    if real_roots:
         sub_dirs = set()
         for p in file_paths:
             try:
@@ -162,15 +162,21 @@ def _collect_watch_dirs(file_paths, argv, env):
                     rel_dir = os.path.dirname(rp[len(prefix):])
                     if rel_dir:
                         sub_dirs.add(rel_dir)
+        # A quoted "sub/a.h" searches the including file's directory first,
+        # even with a single -I or CPATH root. Freeze the parent list before
+        # adding descendants. A missing component is covered by its parent's
+        # listing, so avoid caching every nonexistent combination.
+        parents = tuple(ordered)
         for sd in sorted(sub_dirs):
-            for r, _ in real_roots:
-                cand = os.path.join(r, sd)
-                add_dir(cand)
-                # Also ensure every intermediate parent up to r is watched if cand doesn't exist yet.
-                cur = os.path.dirname(cand)
-                while cur and cur != r and cur != os.path.dirname(cur):
-                    add_dir(cur)
-                    cur = os.path.dirname(cur)
+            parts = sd.split(os.sep)
+            for parent in parents:
+                cur = parent
+                for part in parts:
+                    cur = os.path.join(cur, part)
+                    if cur not in seen:
+                        if not os.path.lexists(cur):
+                            break
+                        add_dir(cur)
 
     return ordered
 
@@ -339,6 +345,9 @@ def cmd_check(cache_path, src, out_path, meta, argv):
         need_hash = (
             st.st_size != size
             or st.st_mtime_ns != mtime_ns
+            # An archive can restore the old mtime on a same-size edit. On Unix
+            # ctime still advances, so rehash instead of failing every pre-link check.
+            or st.st_ctime_ns >= saved_ns - RECENT_NS
             or st.st_mtime_ns >= saved_ns - RECENT_NS
             or abs(now_ns - st.st_mtime_ns) < RECENT_NS
         )

@@ -1334,6 +1334,8 @@ EOF
     [ "$got" = "$2/$3/$4" ] || { echo "FAIL (Test 19): $1: af3/tu_two/-M = $got, wanted $2/$3/$4" >&2; exit 1; }
   }
 
+  # Use an archived timestamp outside the recent-edit window.
+  touch -t 202001010000 "$SB7/af3/src/removable.h"
   # 19a. Cold incremental build populates depcache.
   run7 || { echo "FAIL (Test 19): cold build failed" >&2; exit 1; }
   want7 "cold build" 1 1 2
@@ -1342,6 +1344,15 @@ EOF
   # 19b. Unchanged rebuild skips both -M and -c.
   run7 || exit 1
   want7 "unchanged no-op" 0 0 0
+
+  # Restore a same-size header with changed contents and the original mtime.
+  printf '#define DEL_VAL 11\n' > "$SB7/af3/src/removable.h"
+  touch -t 202001010000 "$SB7/af3/src/removable.h"
+  run7 || { echo "FAIL (Test 19): restored mtime blocked rebuild" >&2; exit 1; }
+  want7 "changed bytes with restored mtime" 1 0 1
+  grep -q 'return 1 + 11;' "$SB7/cf-af3.o" || exit 1
+  printf '#define DEL_VAL 10\n' > "$SB7/af3/src/removable.h"
+  run7 || exit 1
 
   # 19c. Touched-but-equal header (mtime bumped, identical bytes) skips both -M and -c.
   touch -d "+5 seconds" "$SB7/af3/src/removable.h"
@@ -1367,12 +1378,29 @@ EOF
   run7 || exit 1
   want7 "unchanged after delete fallback" 0 0 0
 
+  # A quoted subpath can shadow a CPATH header inside an existing directory.
+  mkdir -p "$SB7/af3/src/sub" "$SB7/inc/sub"
+  export CPATH="$SB7/inc"
+  printf '#define SHADOW_VAL 3\n' > "$SB7/inc/sub/value.h"
+  printf '#include "sub/value.h"\nint tu_v() { return SHADOW_VAL; }\n' > "$SB7/af3/src/tu_two.cu"
+  run7 || exit 1
+  grep -q 'return 3;' "$SB7/cf-af3.tu_two.o" || exit 1
+  run7 || exit 1
+  want7 "unchanged nested include" 0 0 0
+  printf '#define SHADOW_VAL 4\n' > "$SB7/af3/src/sub/value.h"
+  run7 || exit 1
+  want7 "nested quoted shadow" 0 1 1
+  grep -q 'return 4;' "$SB7/cf-af3.tu_two.o" || exit 1
+  run7 || exit 1
+  want7 "unchanged after nested shadow" 0 0 0
+
   # 19f. Deleting a required header (no fallback) must run -M and fail the build instead of reusing stale .o!
   rm "$SB7/af3/src/removable.h"
   if run7; then
     echo "FAIL (Test 19): reused stale object after deleting required header" >&2; exit 1
   fi
   [ "$(ndep7)" -ge 1 ] || { echo "FAIL (Test 19): did not fall back to -M on deleted header" >&2; exit 1; }
+  unset CPATH
 fi
 
 echo "PASS test_build_sh"
