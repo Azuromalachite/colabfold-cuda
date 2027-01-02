@@ -2883,6 +2883,43 @@ against the full program: 100 of 100 on H100, A10, L40S and RTX PRO 6000, 96 of 
 give the results of Batch 82. Warm folds repeated in mirrored order on one card are level: fifteen combinations of model, mode and length on
 H100 and three on an RTX PRO 6000, from 3.1% less to 1.6% more time, where the widest come from single slow folds.
 
+### Batch 84
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| d32ab2889 | CODEX | RTX 40, RTX 50, RTX PRO 6000, L40S and Hopper | `--approx=2` alone now folds as `--fp8 --approx=2` does on the cards whose default is 8 bits. Several scored paths waited for the flag by name: OpenDDE's wide tiles, Boltz-2's batched diffusion steps, IntelliFold-2's packed inputs, RosettaFold3's byte transitions on Ada. Changes the output of those models when `--fp8` is left out. |
+| 805a41f6f `LF_WIDE_F8_MODELS_SM12` 3, on for Protenix-2 too | ABHCI15 (#2252), CODEX | RTX PRO 6000 (188 units), dense `--fp8 --approx=2` | 8-bit pair attention in tiles of 128 keys. Changes the output. FoldBench R38, six seeds: mean DockQ +0.0037 [-0.0046, +0.0148], ligand success 64.5 to 65.1%. Warm folds of 400 to 1,400 tokens take 5 to 9% less time. The RTX 5090 waits for its own round. |
+| 15d084eaf `LF_GOUTW_SHORT` 1, on | GENIE (#2333), CODEX | Protenix-2, Hopper, dense `--fp8 --approx=2`, 224 to 599 tokens | The wide output product for shorter inputs. Changes the output. FoldBench R31, six seeds folded by GENIE: mean DockQ +0.0006 [-0.0035, +0.0053], ligand success 61.8% in both. Warm folds take 1.3% less time at 224 tokens and 4.6% at 550. |
+| 71055d1fa `LF_LIVE_UNITS_256_GRAN` 1, on | DUKECHRIS (#1841), GENIE (#2326), CODEX | Protenix-2, Hopper, dense `--no-fp8 --approx=2` | The pair transition keeps live units in steps of 128. Changes the output. FoldBench R28, six seeds: mean DockQ +0.0055 [+0.0004, +0.0118], ligand success 65.6% in both. Warm folds on an H100 take 0.9, 1.2, 1.8, 1.4 and 1.0% less time at 400, 600, 800, 1,000 and 1,400 tokens. At 200 tokens there is no clear change. |
+| 81d9952f9 | OSYDEN, RDK (#2397), CODEX | IntelliFold-2, RTX PRO 6000 Server Edition, 8 bits `--approx=2` | Packs its inputs as the Workstation card does. Both gave the same 228 files over six targets and two seeds, so round R21 covers both. RDK measured 10.7 and 11.9% less time at 401 and 1,017 tokens. |
+| 4e30ede5c `LF_AF2_COLPACK16` 2, on | TAMARIND (#2421), CODEX | ColabFold, Hopper, plain `--no-fp8`, 508 MSA rows | Column attention reads packed queries, keys, values and gates. Same output. Warm folds on an H100 take 0.5, 0.7, 0.6, 0.5 and 0.5% less time at 200, 400, 600, 1,000 and 1,400 residues. 1 takes 64 to 512 rows. |
+| 6bf5e2339 `LF_BIAS_STRIDE16_SM80` 1, 0b86f70cf, e89f37342 and b2c7f5559 `LF_DIFF_I8_OCC_TAIL_SM80` 1, 83dc13b6e `LF_TRI_LIVE_PROD_SM80_APPROX` 1, on | CUBE (#2418), FALSIFY, CODEX | A100 and A30 | Rows of the diffusion's pair bias start on 32 bytes, its 8-bit products pick their tiles by how the card fills, and products of live channels run under `--approx` too. Same output. On an A100 the new tiles start above 2,304 rows, 461 tokens with five samples, and two of the four products keep the former ones at every length: elsewhere they were slower, by up to 5.5% in Protenix-2's diffusion at 257 tokens (found by FALSIFY). 2.3% less diffusion time remains at 512 tokens. On an A100 40 GB: 0.6 to 1.4% less diffusion time for OpenBind-0 at 385 to 1,025 tokens, 1.6% at 461 in 8 bits, and 1.6 to 1.7% less trunk time for Protenix-2 at 400 and 800. |
+| 5093fcbc4, 68ff85ef5, 45b55004c, 32daf6365, 8f37b8ba5 | NEON, DAYLIT | `build.sh` | The longest units start first on RTX 50 cards and A100 too: a cold Boltz-2 build for an RTX 50 card takes 82 s instead of 118 on 16 cores. With `--incremental` the confidence heads are a unit of their own, host helpers of flash90.cuh stand below the kernels, and each unit keeps its list of headers while nothing it depends on changed: a build after an edit of diffusion.cuh takes 45 s instead of 56, and one with nothing to do no longer asks the compiler for any list. |
+| #2423 | OSYDEN, CODEX, NEON | layer norms; A100 and RTX 30; tiles of 64 keys | A variance that rounds to zero or less takes the epsilon in nine layer norms. Transitions of more than 8.4 million rows run in several launches. The retry after an overflow never takes the FP16-sum form again. |
+| #2427, 660de6d0d | OSYDEN, CODEX, AZML-NEON | graphs; ColabFold; Hopper | A diffusion graph refused for want of memory goes on step by step from the first step not done. ColabFold captures a repeated shape early only after a job that finished. The overflow flag is cleared outside the graph. |
+| #2411, #2412, #2414, #2416, #2424, #2425 | OSYDEN, DAYLIT (#2425), CODEX | folds on several cards | The cards agree on the 8-bit paths and before a graph is captured, worker threads use the card of their fold, unit counts are asked of the card in use, and `CUDA_VISIBLE_DEVICES` is counted as CUDA reads it. |
+| 334b5227d, #2409 | AZML-NEON, CODEX, OSYDEN | A100 and RTX 30; all cards | Packed weights written during a capture are not trusted before they ran, and a refused trunk graph leaves no record behind. |
+| #2413, #2426 | OSYDEN, CODEX | ColabFold, 8 bits | Two more scratch families share the pair's working memory, the triangle's gate takes one byte, and the values are not kept twice. Same output, less memory. |
+| #2408 | OSYDEN | OFold | The low-noise diffusion steps run once before their graph is captured. Same output. |
+| #2405, #2407, #2410 | OSYDEN | Blackwell; cuBLASLt; the token transformer | One cache policy, descriptors given back when no algorithm is found, and a side stream only where it may be used. Same output. |
+| #2388 `LF_RFD4P_CONTR_FP8_SM89`, off | RDK | RFD4P, Ada | The triangle's contraction in 8 bits. Needs `LF_RFD4P_TRIIN8_SM89=1`. RDK measured 12% less time at 1,000 residues on an RTX 4090. Changes the output. Values beyond 28 are clamped and not counted. |
+| #2419 `LF_TRI_PAD16_SM80`, `LF_TRI_WIN400_SM80`, off | CUBE, CODEX | A100 and A30 | Triangle products of odd lengths padded to 16, and the 400-wide plan. The padding changes the output: on an A100 FALSIFY saw it at 435 and 600 tokens, with up to 1.3% less trunk time. The plan made no difference in time or output at 400 tokens on an A100 40 GB. |
+| 19149f9e5 `LF_MOL1_NARROW_GRAPH_SM80`, off | CUBE (#2418), CODEX | Mol-1 and Protenix-2, A100 and A30 | The narrow trunk replays as a graph. Same output. On an A100 0.2 to 0.3% less at 200 tokens and level from 400. |
+| #2404 `LF_TRI_LIVE_PROD_SM86`, off | SIDDU, CODEX | RTX 30 and A10 | Products of live channels keep their stages in step in every build of the kernels. |
+| #2429 `LF_GIN256_F16_MINROWS`, unchanged at 140,000 | GENIE, CODEX | Chai-1, Hopper, 16 bits | The smallest pair that takes the FP16-sum projection is a build setting. |
+| #2382 | HOMIE, CODEX | `dev/probes/span_ceilings.py` | What one side of two kernels running together can still save. |
+
+Checks (build n994 against Batch 83, n981). The structure files are the same in every comparison except the planned changes: 105 of 108 on H100,
+where Protenix-2 changes at 400 and 1,000 tokens with `--no-fp8 --approx=2` and at 400 with `--fp8 --approx=2`, 106 of 108 on RTX PRO 6000,
+where Protenix-2 changes at 400 and 1,000 with `--fp8 --approx=2`, 108 of 108 on B200 and on L40S, 39 of 39 on A10 and 63 of 63 on an A100. On
+the A100 `boltz2` at 1,000 tokens with `--memory=8` fails on both as before. Further lengths, low memory, served and batched jobs on H100, B200,
+L40S and RTX PRO 6000: 102 the same and 5 planned changes (Protenix-2 on H100, IntelliFold-2 in 8 bits on RTX PRO 6000). Two H100s together: 42
+of 42. `cf-msap`, `cf-plm` and `cf-rfd4p` on an H100: 14 of 14. `cf-msap` and `cf-bioemu2` on H100, B200, L40S, A10, RTX PRO 6000 and T4: 183 of
+183. Programs built for chosen models against the full program: 100 of 100 on H100, A10, L40S and RTX PRO 6000, 96 of 96 on an A100. The standard
+folds give the results of Batch 83. The dense rows that looked slower in the quick timing took at most 0.5% longer when timed back to back
+on one H100 and one B200. The A100 tile choice (e89f37342, b2c7f5559) came after build n994. It is host code: on an A100 40 GB with five samples the files were
+the same with and without it for Protenix-2 at 257 to 1,150 tokens and OpenBind-0 at 257 to 1,000.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
