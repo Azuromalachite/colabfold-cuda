@@ -4391,7 +4391,12 @@ static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB"
 #error "LF_EF2_L2H must be 0 or 1"
 #endif
 #ifndef LF_EF2_OI_FWD132
-#define LF_EF2_OI_FWD132 0  // opt-in FORWARD=true + L2::evict_last(1.0) on non-edge triOutIn90K<OIParams> at L>=512 on Hopper (0-ULP)
+// Only cf-ef2 and its kernel shards. Keep either earlier experiment available in isolation.
+#if defined(LF_EF2_MAIN_TU) && !LF_EF2_HOPPER_WAVE_GEN && !LF_EF2_L2H
+#define LF_EF2_OI_FWD132 1
+#else
+#define LF_EF2_OI_FWD132 0
+#endif
 #endif
 #if LF_EF2_OI_FWD132 != 0 && LF_EF2_OI_FWD132 != 1
 #error "LF_EF2_OI_FWD132 must be 0 or 1"
@@ -4500,8 +4505,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       uint64_t polL = 0;
       if constexpr (useL2H) { polL = oi_evict_last(); }
       auto ldW = [&](void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
-        if constexpr (useL2H) { oi_tma_load_3d_h(dst, m, bar, c0, c1, c2, polL); }
-        else                  { tma_load_3d(dst, m, bar, c0, c1, c2); }
+        if constexpr (useL2H) {
+#if LF_EF2_HOPPER_WAVE_GEN && LF_EF2_OI_FWD132 && !LF_EF2_L2H
+          // Both explicitly on: the old wave selector also runs FORWARD at 320..511.
+          if (p.n < 512) { tma_load_3d(dst, m, bar, c0, c1, c2); return; }
+#endif
+          oi_tma_load_3d_h(dst, m, bar, c0, c1, c2, polL);
+        } else { tma_load_3d(dst, m, bar, c0, c1, c2); }
       };
 #else
       auto ldW = [&](void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
