@@ -300,20 +300,6 @@ inline bool allowApprox() { return processSettingsHeld().approx > 0; }
 inline bool allowLegacyApprox() { return !MANAGED || allowApprox(); }
 }
 namespace fl90 {
-inline uint8_t* v8tScratch(size_t need) {
-  static LF_TLS uint8_t* buf = nullptr;
-  static LF_TLS size_t cap = 0;
-  if (need > cap && !capturingNow()) {
-    uint8_t* nb = nullptr;
-    if (cudaMalloc(&nb, need) == cudaSuccess) {
-      if (buf) CK(cudaFree(buf));
-      buf = nb; cap = need;
-    } else {
-      cudaGetLastError();
-    }
-  }
-  return need <= cap ? buf : nullptr;
-}
 #ifndef LF_F16_C16_SM89
 #define LF_F16_C16_SM89 0    // 1: allow CUBLAS_COMPUTE_16F in gemm16Lt on sm_89 with gemm16NonFiniteH16K overflow scan + PV_HACC_OFF retry (keeps diffI8K active)
 #endif
@@ -3533,6 +3519,27 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
+namespace fl90 {
+inline uint8_t* v8tScratch(size_t need) {
+  static LF_TLS uint8_t* buf = nullptr;
+  static LF_TLS size_t cap = 0;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { if (buf) { CK(lfFree(buf)); buf = nullptr; cap = 0; ++MEM_GEN; } });
+    hooked = true;
+  }
+  if (need > cap && !capturingNow()) {
+    uint8_t* nb = nullptr;
+    if (lfMalloc(&nb, need) == cudaSuccess) {
+      if (buf) CK(lfFree(buf));
+      buf = nb; cap = need; ++MEM_GEN;
+    } else {
+      cudaGetLastError();
+    }
+  }
+  return need <= cap ? buf : nullptr;
+}
+}
 // a test build (build.sh --define=LF_E8_SAT=1) counts the e4m3 bytes at the format's ceiling (+-448: 0x7E / 0xFE) of each
 // site that calls e8Sat, on the device, and prints them at the end of a fold; the shipped binary has neither
 #ifndef LF_E8_SAT
