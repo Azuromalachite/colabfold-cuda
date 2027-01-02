@@ -236,7 +236,7 @@ static int foldMain(int argc, char** argv) {
   MEM_RESERVE = (size_t)1 << 30;
   // the trunk's modules' large scratch shared between them (common.cuh, SHARED SCRATCH): every family below proved by a
   // scribbled fold bit-identical to the unshared one - one GPU and sharded, the big-input paths, boltz2, MSA, template
-  SHARED_FAMILIES = { "tri.", "grid.", "tr.", "msaatt.", "opm.", "st.", "emb.", "p16.", "tmpl." };
+  SHARED_FAMILIES = { "tri.", "grid.", "tr.", "msaatt.", "opm.", "st.", "emb.", "p16.", "tmpl.", "gopm." };
   // (chai-1's MSA transition runs inside its weighted averaging, which holds msaatt.ln across it: trunk.cuh msaAttention;
   // and msaBlock takes msaatt.ln and opm.ln in ONE LayerNorm before the outer product mean, so msaatt.ln is held across
   // the whole OPM - sharing a slot with opm.*, as it did past 32 MB (AF3, 5CAJ with 1,024 rows), the OPM wrote over the
