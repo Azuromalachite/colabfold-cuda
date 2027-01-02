@@ -45,6 +45,8 @@ namespace ofo {
 #if LF_OFOLD_MOE_LP
 static thread_local bool OFOLD_W6_ATTN = false;
 #endif
+static thread_local bool OFOLD_RT_FP8_TU = false;
+[[maybe_unused]] static inline bool ofoldRtFp8Active() { return OFOLD_RT_FP8_TU; }
 
 static inline int currentDeviceCc() {
   int dev = 0;
@@ -120,12 +122,13 @@ bool tu_readySparse(cudaStream_t stream) {
 #endif
 }
 
-bool tu_tryLaunch16(const AttnP16& p, cudaStream_t stream, bool w6Attn, bool sparseAllow,
+bool tu_tryLaunch16(const AttnP16& p, cudaStream_t stream, bool w6Attn, bool rtFp8Active, bool sparseAllow,
                     void* (*allocFn)(size_t), void (*freeFn)(void*)) {
   gStream = stream;
   gSparseAllowed = sparseAllow;
   gAllocFn = allocFn;
   gFreeFn = freeFn;
+  ofo::OFOLD_RT_FP8_TU = rtFp8Active;
 #if LF_OFOLD_MOE_LP
   ofo::OFOLD_W6_ATTN = w6Attn;
 #else
