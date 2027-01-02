@@ -44,10 +44,10 @@ template __global__ void gopm8::inK8Tiled<192, 32, true, false>(float const*, __
 template __global__ void gopm8::inK8Tiled<64, 32, false, false>(float const*, __half const*, float const*, float const*, __half const*, __half const*, float const*, unsigned char*, unsigned char*, int, int, int, float, __half*, float const*, float const*);
 template __global__ void gopm8::inK8Tiled<64, 32, false, true>(float const*, __half const*, float const*, float const*, __half const*, __half const*, float const*, unsigned char*, unsigned char*, int, int, int, float, __half*, float const*, float const*);
 template __global__ void gopm8::inK8Tiled<64, 32, true, false>(float const*, __half const*, float const*, float const*, __half const*, __half const*, float const*, unsigned char*, unsigned char*, int, int, int, float, __half*, float const*, float const*);
-template __global__ void msa8::fromHeadsOutK<32>(__half const*, __half const*, __half const*, float*, int, int);
-template __global__ void msa8::fromHeadsOutK<8>(__half const*, __half const*, __half const*, float*, int, int);
-template __global__ void opmin::in8K<false>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
-template __global__ void opmin::in8K<true>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void msa8::fromHeadsOutK<32, float>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void msa8::fromHeadsOutK<8, float>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void opmin::in8K<false, float>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void opmin::in8K<true, float>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
 template __global__ void singleSoftmaxK<__half, 0>(float const*, float const*, float const*, __half*, int, float, int, unsigned long);
 template __global__ void singleSoftmaxK<__half, 10>(float const*, float const*, float const*, __half*, int, float, int, unsigned long);
 template __global__ void singleSoftmaxK<__half, 11>(float const*, float const*, float const*, __half*, int, float, int, unsigned long);

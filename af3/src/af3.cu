@@ -569,6 +569,8 @@ static int foldMain(int argc, char** argv) {
       // glu90::upDown16Float reads W1 via Wh but converts W2 from W to bf16.
       // Rows vary by job (S*n for the MSA, n for the single), including under --serve.
       if (leaf == "transition2" && hopperKernels() && !fp8Asked90()) return false;
+      if (msaBlk && mod == "msaTransition" && leaf == "transition2" &&
+          LF_MSA_BF16 && !LF_PAIR_FP16 && !hopperKernels() && bf16Kernels() && (ccOf() == 80 || ccOf() == 86)) return false;
       return leaf == "transition1" || leaf == "transition2";
     }
     if (mod == "pairTransition")
@@ -1773,7 +1775,8 @@ static int foldMain(int argc, char** argv) {
       const size_t tfBytes = (size_t)tokens * (size_t)F * sizeof(float);
       const size_t tfScratchLive = 4u * tfBytes;
       // Exact makeTrunk + trunkMsa persistent allocations live at msa.prePairOnCard (trunk.cuh:877,988-1023):
-      const size_t msaActBytes   = (size_t)Smax * (size_t)tokens * (size_t)Cm * sizeof(float);
+      const size_t msaActBytes   = (size_t)Smax * (size_t)tokens * (size_t)Cm *
+                                   (msa16Eligible(fast, Cm, false) ? sizeof(__nv_bfloat16) : sizeof(float));
       const size_t singleBytes   = 2u * (size_t)tokens * (size_t)Cs * sizeof(float);
       const size_t pairMaskBytes = pairs * sizeof(float);
       const size_t msaStageBytes = (size_t)Smax * (size_t)tokens *
@@ -2078,7 +2081,7 @@ static int foldMain(int argc, char** argv) {
     SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
   }
   const bool allowPair16 = fast && !pairFp32 && !loadEmbeddings;
-  t = makeTrunk(nullptr, msaCap, allowPair16, tfDev, loadEmbeddings);
+  t = makeTrunk(nullptr, msaCap, allowPair16, tfDev, loadEmbeddings, fast && !loadEmbeddings);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
   t.drawSeed = seedList[0];
   // (its atom encoder's scratch given back at once where the pair is large - nothing reads it once target_feat is
@@ -2124,6 +2127,7 @@ static int foldMain(int argc, char** argv) {
   const bool want16 = allowPair16 && pair16Eligible(t);
   if (pairFp32) printf("trunk: the pair in fp32\n");
   if (want16) printf("trunk: the pair in bf16\n");
+  if (t.m16) printf("trunk: the msa in bf16\n");
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED. AlphaFold 3 runs its whole model once a seed, so every
   // seed's trunk draws its own MSA rows each pass (shared/af3/msa-draw.js); one trunk for every seed was the first
   // seed's draws under all of them. Where nothing is drawn - an alignment no deeper than the rows a pass reads, chai-1,

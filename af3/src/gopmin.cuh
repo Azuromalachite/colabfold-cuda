@@ -27,12 +27,13 @@ template <int O, bool GROUPED> constexpr int TILES = GROUPED ? GT : 1;
 template <int O, bool GROUPED> constexpr size_t SMEM = (GROUPED ? 2 : 1) * ((size_t)R * LDA + (size_t)CM * (2 * O * 2 + 16));
 constexpr float LO_SCALE = 2048.f, LO_INV = 1.f / 2048.f;
 // GROUPED: wl, wr f32 [CM][O]; plain: f16
-template <int O, bool GROUPED>
+template <int O, bool GROUPED, class MT = float>
 __global__ void __launch_bounds__(128, GROUPED ? 2 : 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const void* __restrict__ wlv,
     const void* __restrict__ wrv, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows)
 #if LF_OWN(5)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   constexpr int NC = 2 * O, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
@@ -71,9 +72,9 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
       const int lr = threadIdx.x >> 1, hf = threadIdx.x & 1;
       const size_t r = row0 + lr;
       float xv[32], s = 0.f, ss = 0.f;
-      const float4* x = reinterpret_cast<const float4*>(msa + (r < rows ? r : 0) * CM + hf * 32);
+      const size_t base4 = ((r < rows ? r : 0) * CM + hf * 32) / 4;
 #pragma unroll
-      for (int q = 0; q < 8; ++q) { const float4 v = x[q]; xv[q * 4] = v.x; xv[q * 4 + 1] = v.y; xv[q * 4 + 2] = v.z; xv[q * 4 + 3] = v.w; }
+      for (int q = 0; q < 8; ++q) { const float4 v = msaLoad4<MT>(msa, base4 + q); xv[q * 4] = v.x; xv[q * 4 + 1] = v.y; xv[q * 4 + 2] = v.z; xv[q * 4 + 3] = v.w; }
 #pragma unroll
       for (int c = 0; c < 32; ++c) { s += xv[c]; ss += xv[c] * xv[c]; }
       s += __shfl_xor_sync(~0u, s, 1); ss += __shfl_xor_sync(~0u, ss, 1);
@@ -165,24 +166,41 @@ inline bool has(int Cm, int o, int k) { return LF_GOPM_IN && ccMajor() >= 8 && C
 inline bool hasPlain(int Cm, int o) { return LF_GOPM_IN && ccMajor() >= 8 && Cm == CM && o == 32 && fitsSmem(SMEM<32, false>); }
 template <int O, bool GROUPED>
 inline void launch(const float* msa, const float* lnS, const float* lnO, const void* wl, const void* wr, const float* mask,
-                   half* L, half* Rr, size_t rows) {
+                   half* L, half* Rr, size_t rows, bool m16 = false) {
   constexpr size_t smem = SMEM<O, GROUPED>;
+  const size_t per = (size_t)R * TILES<O, GROUPED>;
+#if LF_MSA_BF16
+  if (m16) {
+    if constexpr (smem > 48 * 1024) {
+      static LF_TLS bool attr16 = false;
+      if (!attr16) { smemAttr((inK<O, GROUPED, __nv_bfloat16>), (int)smem); attr16 = true; }
+    }
+    inK<O, GROUPED, __nv_bfloat16><<<(unsigned)((rows + per - 1) / per), 128, smem, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
+#endif
   if constexpr (smem > 48 * 1024) {
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((inK<O, GROUPED>), (int)smem); attr = true; }
+    if (!attr) { smemAttr((inK<O, GROUPED, float>), (int)smem); attr = true; }
   }
-  const size_t per = (size_t)R * TILES<O, GROUPED>;
-  inK<O, GROUPED><<<(unsigned)((rows + per - 1) / per), 128, smem, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+  inK<O, GROUPED, float><<<(unsigned)((rows + per - 1) / per), 128, smem, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
   CK(cudaGetLastError());
 }
 // chai-1's: wl, wr f32 [64][64]; Lg, Rg [8][rows][8] f16
 inline void run(const float* msa, const float* lnS, const float* lnO, const float* wl, const float* wr, const float* mask,
-                half* Lg, half* Rg, size_t rows) {
-  launch<64, true>(msa, lnS, lnO, wl, wr, mask, Lg, Rg, rows);
+                half* Lg, half* Rg, size_t rows, bool m16 = false) {
+  launch<64, true>(msa, lnS, lnO, wl, wr, mask, Lg, Rg, rows, m16);
 }
 // the plain outer product's: wl, wr f16 [64][32]; L, R [rows][32] f16
 inline void runPlain(const float* msa, const float* lnS, const float* lnO, const half* wl, const half* wr, const float* mask,
-                     half* L, half* Rr, size_t rows) {
-  launch<32, false>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+                     half* L, half* Rr, size_t rows, bool m16 = false) {
+  launch<32, false>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows, m16);
 }
 }  // namespace gopm
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(5) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void gopm::inK<32, false, __nv_bfloat16>(const float*, const float*, const float*, const void*, const void*, const float*, half*, half*, size_t);
+template __global__ void gopm::inK<64, true, __nv_bfloat16>(const float*, const float*, const float*, const void*, const void*, const float*, half*, half*, size_t);
+#endif

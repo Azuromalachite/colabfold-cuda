@@ -515,7 +515,7 @@ template <int CM> __host__ __device__ constexpr size_t opmInSmem() {
   return ((size_t)OPM_IN_R * CM + (size_t)CM * OPM_IN_NC) * 2;  // CM=128: 32,768 B; CM=192: 49,152 B
 }
 
-template <int CM, bool DUAL_LN>
+template <int CM, bool DUAL_LN, class MT = float>
 __global__ void __launch_bounds__(128, CM == 128 ? 4 : 2)
 opmInWideK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO,
            half* __restrict__ lnAtt, const float* __restrict__ attS, const float* __restrict__ attO,
@@ -524,6 +524,7 @@ opmInWideK(const float* __restrict__ msa, const float* __restrict__ lnS, const f
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   static_assert(CM == 128 || CM == 192, "opmInWideK supports CM = 128 or 192");
   constexpr int O = 32, NC = 64, R = OPM_IN_R;
   extern __shared__ __align__(16) unsigned char sm[];
@@ -557,7 +558,7 @@ opmInWideK(const float* __restrict__ msa, const float* __restrict__ lnS, const f
         *reinterpret_cast<uint2*>(As + swCol) = make_uint2(0u, 0u);
         continue;
       }
-      const float4 v4 = __ldg(reinterpret_cast<const float4*>(msa + r * CM + c4));
+      const float4 v4 = msaLoad4<MT>(msa, (r * CM + c4) >> 2);
       float xv[4] = {v4.x, v4.y, v4.z, v4.w};
       float s = 0.f;
 #pragma unroll
@@ -606,12 +607,12 @@ opmInWideK(const float* __restrict__ msa, const float* __restrict__ lnS, const f
       const int lr = rb * 8 + hw;
       const size_t r = row0 + lr;
       const bool ok = (r < rows);
-      const float4* src = reinterpret_cast<const float4*>(msa + (ok ? r : 0) * CM);
+      const size_t base4 = ((ok ? r : 0) * CM) >> 2;
       float4 fv[3];
       float s = 0.f;
 #pragma unroll
       for (int sl = 0; sl < 3; ++sl) {
-        fv[sl] = ok ? __ldg(src + sl * 16 + hl) : make_float4(0.f, 0.f, 0.f, 0.f);
+        fv[sl] = ok ? msaLoad4<MT>(msa, base4 + sl * 16 + hl) : make_float4(0.f, 0.f, 0.f, 0.f);
         s += (fv[sl].x + fv[sl].y) + (fv[sl].z + fv[sl].w);
       }
 #pragma unroll
@@ -852,12 +853,14 @@ vgToHeads128K(const half* __restrict__ ln, const half* __restrict__ Wv, const ha
 //   msa[s][i][0..127] += (oh[h][i][s][e] * sigmoid(gate[s][i][h*32+e])) @ Wout[256][128]
 // 8 warps (256 threads = 4 row-warps x 2 col-warps), 64 KB SMEM (2 stages x 32 KB: sO 8KB + sG 8KB + sW 16KB).
 // Epilogue reuses the current stage's 32 KB (16 KB per col-half) for coalesced float4 RMW into msa.
+template <class MT = float>
 __global__ void __launch_bounds__(256, 2)
 fromHeadsOut128K(const half* __restrict__ oh, const half* __restrict__ gate,
                  const half* __restrict__ Wout, float* __restrict__ msa, int sc, int n)
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   constexpr int BT = 4, R = ATT128_R, CM = ATT128_CM, D = ATT128_D, WD = ATT128_WD, KC = 4;
   constexpr size_t STAGE_BYTES = 32768;  // sO (8 KB) + sG (8 KB) + sW (16 KB)
   const int i0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
@@ -988,7 +991,7 @@ fromHeadsOut128K(const half* __restrict__ oh, const half* __restrict__ gate,
       for (int k = 0; k < 4; ++k) {
         const int r = epRowBase + k * 16;
         if (s0 + r < sc) {
-          curV[k] = *reinterpret_cast<const float4*>(msa + ((size_t)(s0 + r) * n + i) * CM + cOff);
+          curV[k] = msaLoad4<MT>(msa, (((size_t)(s0 + r) * n + i) * CM + cOff) >> 2);
           addV[k] = *reinterpret_cast<const float4*>(sF + r * 128 + (cOff ^ ((r & 7) << 2)));
         }
       }
@@ -997,7 +1000,7 @@ fromHeadsOut128K(const half* __restrict__ oh, const half* __restrict__ gate,
         const int r = epRowBase + k * 16;
         if (s0 + r < sc) {
           curV[k].x += addV[k].x; curV[k].y += addV[k].y; curV[k].z += addV[k].z; curV[k].w += addV[k].w;
-          *reinterpret_cast<float4*>(msa + ((size_t)(s0 + r) * n + i) * CM + cOff) = curV[k];
+          msaStore4<MT>(msa, (((size_t)(s0 + r) * n + i) * CM + cOff) >> 2, curV[k]);
         }
       }
     }
@@ -1169,17 +1172,34 @@ template <int CM>
 inline void runOpmInWideT(const float* msa, const float* lnS, const float* lnO,
                           half* lnAtt, const float* attS, const float* attO,
                           const half* wl, const half* wr, const float* mask,
-                          half* L, half* Rr, size_t rows) {
+                          half* L, half* Rr, size_t rows, bool m16 = false) {
   constexpr size_t smem = opmInSmem<CM>();
   const unsigned nb = (unsigned)((rows + OPM_IN_R - 1) / OPM_IN_R);
+#if LF_MSA_BF16
+  if (m16) {
+    if (lnAtt) {
+      static LF_TLS bool attr16 = false;
+      if (!attr16 && smem > 48 * 1024) { smemAttr((opmInWideK<CM, true, __nv_bfloat16>), (int)smem); attr16 = true; }
+      opmInWideK<CM, true, __nv_bfloat16><<<nb, 128, smem, STREAM>>>(msa, lnS, lnO, lnAtt, attS, attO, wl, wr, mask, L, Rr, rows);
+    } else {
+      static LF_TLS bool attr16 = false;
+      if (!attr16 && smem > 48 * 1024) { smemAttr((opmInWideK<CM, false, __nv_bfloat16>), (int)smem); attr16 = true; }
+      opmInWideK<CM, false, __nv_bfloat16><<<nb, 128, smem, STREAM>>>(msa, lnS, lnO, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
+    }
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
+#endif
   if (lnAtt) {
     static LF_TLS bool attr = false;
-    if (!attr && smem > 48 * 1024) { smemAttr((opmInWideK<CM, true>), (int)smem); attr = true; }
-    opmInWideK<CM, true><<<nb, 128, smem, STREAM>>>(msa, lnS, lnO, lnAtt, attS, attO, wl, wr, mask, L, Rr, rows);
+    if (!attr && smem > 48 * 1024) { smemAttr((opmInWideK<CM, true, float>), (int)smem); attr = true; }
+    opmInWideK<CM, true, float><<<nb, 128, smem, STREAM>>>(msa, lnS, lnO, lnAtt, attS, attO, wl, wr, mask, L, Rr, rows);
   } else {
     static LF_TLS bool attr = false;
-    if (!attr && smem > 48 * 1024) { smemAttr((opmInWideK<CM, false>), (int)smem); attr = true; }
-    opmInWideK<CM, false><<<nb, 128, smem, STREAM>>>(msa, lnS, lnO, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
+    if (!attr && smem > 48 * 1024) { smemAttr((opmInWideK<CM, false, float>), (int)smem); attr = true; }
+    opmInWideK<CM, false, float><<<nb, 128, smem, STREAM>>>(msa, lnS, lnO, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
   }
   CK(cudaGetLastError());
 }
@@ -1187,9 +1207,9 @@ inline void runOpmInWideT(const float* msa, const float* lnS, const float* lnO,
 inline void runOpmInWide(int Cm, const float* msa, const float* lnS, const float* lnO,
                          half* lnAtt, const float* attS, const float* attO,
                          const half* wl, const half* wr, const float* mask,
-                         half* L, half* Rr, size_t rows) {
-  if (Cm == 128) runOpmInWideT<128>(msa, lnS, lnO, lnAtt, attS, attO, wl, wr, mask, L, Rr, rows);
-  else           runOpmInWideT<192>(msa, lnS, lnO, lnAtt, attS, attO, wl, wr, mask, L, Rr, rows);
+                         half* L, half* Rr, size_t rows, bool m16 = false) {
+  if (Cm == 128) runOpmInWideT<128>(msa, lnS, lnO, lnAtt, attS, attO, wl, wr, mask, L, Rr, rows, m16);
+  else           runOpmInWideT<192>(msa, lnS, lnO, lnAtt, attS, attO, wl, wr, mask, L, Rr, rows, m16);
 }
 
 inline bool canAtt128(int Cm, int heads, int d) {
@@ -1210,17 +1230,35 @@ inline void runVgToHeads128(const half* ln, const half* Wv, const half* Wg,
 }
 
 inline void runFromHeadsOut128(const half* oh, const half* gate, const half* Wout,
-                               float* msa, int sc, int n) {
+                               float* msa, int sc, int n, bool m16 = false) {
 #if defined(LF_AF3_MAIN_TU) && LF_MSA80 && (LF_TC5_MSA & 2)
-  if (ccOf() == 100 && tc5msa::tryOut(oh, gate, Wout, msa, sc, n)) return;
+  if (!m16 && ccOf() == 100 && tc5msa::tryOut(oh, gate, Wout, msa, sc, n)) return;
+#endif
+  dim3 grid((unsigned)((n + 3) / 4), (unsigned)((sc + ATT128_R - 1) / ATT128_R));
+#if LF_MSA_BF16
+  if (m16) {
+    static LF_TLS bool attr16 = false;
+    if (!attr16) { smemAttr((fromHeadsOut128K<__nv_bfloat16>), (int)SMEM_OUT128); attr16 = true; }
+    fromHeadsOut128K<__nv_bfloat16><<<grid, 256, SMEM_OUT128, STREAM>>>(oh, gate, Wout, msa, sc, n);
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
 #endif
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr(fromHeadsOut128K, (int)SMEM_OUT128); attr = true; }
-  dim3 grid((unsigned)((n + 3) / 4), (unsigned)((sc + ATT128_R - 1) / ATT128_R));
-  fromHeadsOut128K<<<grid, 256, SMEM_OUT128, STREAM>>>(oh, gate, Wout, msa, sc, n);
+  if (!attr) { smemAttr((fromHeadsOut128K<float>), (int)SMEM_OUT128); attr = true; }
+  fromHeadsOut128K<float><<<grid, 256, SMEM_OUT128, STREAM>>>(oh, gate, Wout, msa, sc, n);
   CK(cudaGetLastError());
 }
 
 #endif  // LF_MSA80_DEVICE_ONLY
 #undef M80_TC5_OPM
 }  // namespace msa80
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(0) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void msa80::opmInWideK<128, false, __nv_bfloat16>(const float*, const float*, const float*, half*, const float*, const float*, const half*, const half*, const float*, half*, half*, size_t);
+template __global__ void msa80::opmInWideK<128, true, __nv_bfloat16>(const float*, const float*, const float*, half*, const float*, const float*, const half*, const half*, const float*, half*, half*, size_t);
+template __global__ void msa80::opmInWideK<192, false, __nv_bfloat16>(const float*, const float*, const float*, half*, const float*, const float*, const half*, const half*, const float*, half*, half*, size_t);
+template __global__ void msa80::opmInWideK<192, true, __nv_bfloat16>(const float*, const float*, const float*, half*, const float*, const float*, const half*, const half*, const float*, half*, half*, size_t);
+template __global__ void msa80::fromHeadsOut128K<__nv_bfloat16>(const half*, const half*, const half*, float*, int, int);
+#endif

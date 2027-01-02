@@ -13,11 +13,13 @@ namespace opmin {
 constexpr int CM = 64, O = 32, NC = 2 * O, R = 64, LDA = CM * 2 + 16, LDB = NC * 2 + 16;
 constexpr size_t SMEM = (size_t)R * LDA + (size_t)CM * LDB;      // 9,216 + 9,216 B
 
+template <class MT = float>
 __global__ void __launch_bounds__(128, 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wl,
     const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows)
 #if LF_OWN(5)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
   const size_t row0 = (size_t)blockIdx.x * R;
@@ -34,8 +36,7 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
     const size_t r = row0 + lr;
     half* y = reinterpret_cast<half*>(As + lr * LDA);
     if (r >= rows) { y[lane] = __float2half_rn(0.f); y[lane + 32] = __float2half_rn(0.f); continue; }
-    const float* x = msa + r * CM;
-    float xv[2] = { x[lane], x[lane + 32] }, s = 0, ss = 0;
+    float xv[2] = { msaLoad1<MT>(msa, r * CM + lane), msaLoad1<MT>(msa, r * CM + lane + 32) }, s = 0, ss = 0;
 #pragma unroll
     for (int k = 0; k < 2; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
@@ -90,13 +91,14 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
 #define LF_OPM_IN12 1
 #endif
 constexpr int NT8 = 4;
-template <bool ATT>
+template <bool ATT, class MT = float>
 __global__ void __launch_bounds__(128, ATT ? 4 : 5)      // (two LayerNorms' weights held: 96 registers spill)
 in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, half* __restrict__ att,
      const float* __restrict__ lnS1, const float* __restrict__ lnO1, const half* __restrict__ wl, const half* __restrict__ wr,
      const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows)
 #if LF_OWN(3)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -122,10 +124,10 @@ in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* 
       const int lr = warp * 16 + b * 8 + g;
       const size_t r = row0 + lr;
       const bool ok = r < rows;
-      const float4* x = reinterpret_cast<const float4*>(msa + (ok ? r : 0) * CM + tig * 4);
+      const size_t rUse = ok ? r : 0;
       float4 v[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = x[i * 4];
+      for (int i = 0; i < 4; ++i) v[i] = msaLoad4<MT>(msa, (rUse * CM + tig * 4) / 4 + i * 4);
       float u[4], w[4];
       const float *v0 = &v[0].x, *v1 = &v[1].x, *v2 = &v[2].x, *v3 = &v[3].x;
 #pragma unroll
@@ -210,18 +212,44 @@ inline bool on8(int Cm, int o) {
   return LF_OPM_IN12 && (cc == 120 || (LF_OPM_IN12_SM89 && cc == 89) || (LF_OPM_IN12_SM86 && cc == 86) || (LF_OPM_IN12_SM80 && cc == 80)) && Cm == CM && o == O;
 }
 inline void run8(const float* msa, const float* lnS, const float* lnO, half* att, const float* lnS1, const float* lnO1, const half* wl,
-                 const half* wr, const float* mask, half* L, half* Rr, size_t rows) {
+                 const half* wr, const float* mask, half* L, half* Rr, size_t rows, bool m16 = false) {
   const unsigned nb = (unsigned)((rows + R * NT8 - 1) / (R * NT8));
-  if (att) in8K<true><<<nb, 128, SMEM, STREAM>>>(msa, lnS, lnO, att, lnS1, lnO1, wl, wr, mask, L, Rr, rows);
-  else in8K<false><<<nb, 128, SMEM, STREAM>>>(msa, lnS, lnO, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
+#if LF_MSA_BF16
+  if (m16) {
+    if (att) in8K<true, __nv_bfloat16><<<nb, 128, SMEM, STREAM>>>(msa, lnS, lnO, att, lnS1, lnO1, wl, wr, mask, L, Rr, rows);
+    else in8K<false, __nv_bfloat16><<<nb, 128, SMEM, STREAM>>>(msa, lnS, lnO, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
+#endif
+  if (att) in8K<true, float><<<nb, 128, SMEM, STREAM>>>(msa, lnS, lnO, att, lnS1, lnO1, wl, wr, mask, L, Rr, rows);
+  else in8K<false, float><<<nb, 128, SMEM, STREAM>>>(msa, lnS, lnO, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
   CK(cudaGetLastError());
 }
 
 inline bool applies(int Cm, int o) { return ccMajor() >= 8 && Cm == CM && o == O; }
 inline void run(const float* msa, const float* lnS, const float* lnO, const half* wl, const half* wr, const float* mask,
-                half* L, half* Rr, size_t rows) {
-  inK<<<(unsigned)((rows + R - 1) / R), 128, SMEM, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+                half* L, half* Rr, size_t rows, bool m16 = false) {
+#if LF_MSA_BF16
+  if (m16) {
+    inK<__nv_bfloat16><<<(unsigned)((rows + R - 1) / R), 128, SMEM, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
+#endif
+  inK<float><<<(unsigned)((rows + R - 1) / R), 128, SMEM, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
   CK(cudaGetLastError());
 }
 
 }  // namespace opmin
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(5) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void opmin::inK<__nv_bfloat16>(const float*, const float*, const float*, const half*, const half*, const float*, half*, half*, size_t);
+#endif
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(3) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void opmin::in8K<false, __nv_bfloat16>(const float*, const float*, const float*, half*, const float*, const float*, const half*, const half*, const float*, half*, half*, size_t);
+template __global__ void opmin::in8K<true, __nv_bfloat16>(const float*, const float*, const float*, half*, const float*, const float*, const half*, const half*, const float*, half*, half*, size_t);
+#endif

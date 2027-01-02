@@ -56,12 +56,12 @@ template <int D> __global__ void packK(const half* __restrict__ Wv, const half* 
 #else
 ;
 #endif
-template <int D, bool G_DIRECT = false>
+template <int D, bool G_DIRECT = false, class MT = float>
 __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln, const half* __restrict__ w, const uint2* __restrict__ Pv,
     const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw, const float* __restrict__ mask)
 #if LF_OWN(1)
 {
-  if constexpr ((D == 64 && LF_NEVER_CC8) || (D == 32 && (LF_ON_SM90A || LF_ON_SM100A))) LF_TRAP      // (has(): cc 8 or (cc 12 && D==32), !hopperKernels())
+  if constexpr ((D == 64 && LF_NEVER_CC8) || (D == 32 && (LF_ON_SM90A || LF_ON_SM100A)) || (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8)) LF_TRAP      // (has(): cc 8 or (cc 12 && D==32), !hopperKernels(); msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   using G = Geo<D>;
   constexpr int LDG = G::LDG, WD = G::WD;
   constexpr size_t STAGE = G::STAGE;
@@ -227,8 +227,8 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
   for (int mt = 0; mt < SG; ++mt) {
     const int s = s0 + mt, r0 = i0 + g, r1 = r0 + 8;
     if (s < S) {
-      if (r0 < n) { float2* o = reinterpret_cast<float2*>(msa + ((size_t)s * n + r0) * CM + warp * 8 + tig * 2); float2 x = *o; x.x += oa[mt][0]; x.y += oa[mt][1]; *o = x; }
-      if (r1 < n) { float2* o = reinterpret_cast<float2*>(msa + ((size_t)s * n + r1) * CM + warp * 8 + tig * 2); float2 x = *o; x.x += oa[mt][2]; x.y += oa[mt][3]; *o = x; }
+      if (r0 < n) msaAdd2<MT>(msa, (((size_t)s * n + r0) * CM + warp * 8 + tig * 2) >> 1, oa[mt][0], oa[mt][1]);
+      if (r1 < n) msaAdd2<MT>(msa, (((size_t)s * n + r1) * CM + warp * 8 + tig * 2) >> 1, oa[mt][2], oa[mt][3]);
     }
   }
 }
@@ -249,31 +249,56 @@ inline bool has(int Cm, int heads, int d, int n) {
   return smHolds(2, d == 32 ? Geo<32>::smem() : Geo<64>::smem());
 }
 template <int D>
-inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, const float* mask) {
+inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, const float* mask, bool m16 = false) {
   using G = Geo<D>;
   const size_t nb = (size_t)((n + R - 1) / R) * ((S + SG - 1) / SG);
   if (nb >= (1ull << 31)) { fprintf(stderr, "pwal: %zu blocks\n", nb); lfExit(1); }
   uint2* P = scratch<uint2>("msaatt.pwal", 2 * G::PV + G::PO);
   packK<D><<<blocks(std::max(G::PV, G::PO), 256), 256, 0, STREAM>>>(Wv, Wg, Wo, P, P + G::PV, P + 2 * G::PV);
+#if LF_MSA_BF16
+  if (m16) {
+    if constexpr (D == 64) {
+      static const bool directG = smHolds(2, G::smem() + G::GB);
+      if (directG) {
+        constexpr size_t smD = G::smem() + G::GB;
+        static LF_TLS bool attrD16 = false;
+        if (!attrD16) { smemAttr((pwalK<D, true, __nv_bfloat16>), (int)smD); attrD16 = true; }
+        pwalK<D, true, __nv_bfloat16><<<(unsigned)nb, HW * 32, smD, STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
+        return;
+      }
+    }
+    static LF_TLS bool attr16 = false;
+    if (!attr16) { smemAttr((pwalK<D, false, __nv_bfloat16>), (int)G::smem()); attr16 = true; }
+    pwalK<D, false, __nv_bfloat16><<<(unsigned)nb, HW * 32, G::smem(), STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
+    return;
+  }
+#else
+  (void)m16;
+#endif
   if constexpr (D == 64) {
     static const bool directG = smHolds(2, G::smem() + G::GB);
     if (directG) {
       constexpr size_t smD = G::smem() + G::GB;
       static LF_TLS bool attrD = false;
-      if (!attrD) { smemAttr((pwalK<D, true>), (int)smD); attrD = true; }
-      pwalK<D, true><<<(unsigned)nb, HW * 32, smD, STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
+      if (!attrD) { smemAttr((pwalK<D, true, float>), (int)smD); attrD = true; }
+      pwalK<D, true, float><<<(unsigned)nb, HW * 32, smD, STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
       return;
     }
   }
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((pwalK<D, false>), (int)G::smem()); attr = true; }
-  pwalK<D, false><<<(unsigned)nb, HW * 32, G::smem(), STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
+  if (!attr) { smemAttr((pwalK<D, false, float>), (int)G::smem()); attr = true; }
+  pwalK<D, false, float><<<(unsigned)nb, HW * 32, G::smem(), STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
 }
-// ln [S][n][64]; w [8][n][ldw], its columns from n zero; Wv, Wg [64][8 d]; Wo [8 d][64]; msa [S][n][64] f32, added to;
+// ln [S][n][64]; w [8][n][ldw], its columns from n zero; Wv, Wg [64][8 d]; Wo [8 d][64]; msa [S][n][64] f32/bf16, added to;
 // mask: null, or [S][n] of 0 / 1 - the rows whose VALUES count (the gate reads every row)
 inline void run(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, int d,
-                const float* mask = nullptr) {
-  if (d == 32) launch<32>(ln, w, Wv, Wg, Wo, msa, S, n, ldw, mask);
-  else launch<64>(ln, w, Wv, Wg, Wo, msa, S, n, ldw, mask);
+                const float* mask = nullptr, bool m16 = false) {
+  if (d == 32) launch<32>(ln, w, Wv, Wg, Wo, msa, S, n, ldw, mask, m16);
+  else launch<64>(ln, w, Wv, Wg, Wo, msa, S, n, ldw, mask, m16);
 }
 }  // namespace pwal
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(1) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void pwal::pwalK<32, false, __nv_bfloat16>(const half*, const half*, const uint2*, const uint2*, const uint2*, float*, int, int, int, const float*);
+template __global__ void pwal::pwalK<64, false, __nv_bfloat16>(const half*, const half*, const uint2*, const uint2*, const uint2*, float*, int, int, int, const float*);
+template __global__ void pwal::pwalK<64, true, __nv_bfloat16>(const half*, const half*, const uint2*, const uint2*, const uint2*, float*, int, int, int, const float*);
+#endif

@@ -159,12 +159,13 @@ vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half*
 ;
 #endif
 
-template <int D>
+template <int D, class MT = float>
 __global__ void __launch_bounds__(128, D == 8 ? 4 : 2)
 fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
               const half* __restrict__ Wout, float* __restrict__ msa, int sc, int n)
 #if LF_OWN(3)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   constexpr int BT = 4, WD = 8 * D, KC = WD / C;              // KC: the contraction's 64-wide chunks
   const int i0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
   const int ni = min(BT, n - i0);
@@ -272,7 +273,7 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
       for (int k = 0; k < 4; ++k) {
         const int r = rb0 + k * 8;
         if (s0 + r < sc) {
-          cur[k] = reinterpret_cast<const float4*>(msa + ((size_t)(s0 + r) * n + i) * C)[c4];
+          cur[k] = msaLoad4<MT>(msa, ((size_t)(s0 + r) * n + i) * (C >> 2) + c4);
           add[k] = reinterpret_cast<const float4*>(sF + r * 68)[c4];
         }
       }
@@ -281,7 +282,7 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
         const int r = rb0 + k * 8;
         if (s0 + r < sc) {
           cur[k].x += add[k].x; cur[k].y += add[k].y; cur[k].z += add[k].z; cur[k].w += add[k].w;
-          reinterpret_cast<float4*>(msa + ((size_t)(s0 + r) * n + i) * C)[c4] = cur[k];
+          msaStore4<MT>(msa, ((size_t)(s0 + r) * n + i) * (C >> 2) + c4, cur[k]);
         }
       }
     }
@@ -306,12 +307,27 @@ inline void runVgToHeads(const half* ln, const half* Wv, const half* Wg, half* v
 }
 
 template <int D>
-inline void runFromHeadsOut(const half* oh, const half* gate, const half* Wout, float* msa, int sc, int n) {
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttr(fromHeadsOutK<D>, smemOut<D>()); attr = true; }
+inline void runFromHeadsOut(const half* oh, const half* gate, const half* Wout, float* msa, int sc, int n, bool m16 = false) {
   dim3 grid((unsigned)((n + 3) / 4), (unsigned)((sc + R - 1) / R));
-  fromHeadsOutK<D><<<grid, 128, smemOut<D>(), STREAM>>>(oh, gate, Wout, msa, sc, n);
+#if LF_MSA_BF16
+  if (m16) {
+    static LF_TLS bool attr16 = false;
+    if (!attr16) { smemAttr((fromHeadsOutK<D, __nv_bfloat16>), smemOut<D>()); attr16 = true; }
+    fromHeadsOutK<D, __nv_bfloat16><<<grid, 128, smemOut<D>(), STREAM>>>(oh, gate, Wout, msa, sc, n);
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
+#endif
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttr((fromHeadsOutK<D, float>), smemOut<D>()); attr = true; }
+  fromHeadsOutK<D, float><<<grid, 128, smemOut<D>(), STREAM>>>(oh, gate, Wout, msa, sc, n);
   CK(cudaGetLastError());
 }
 
 }  // namespace msa8
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(3) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void msa8::fromHeadsOutK<8, __nv_bfloat16>(const half*, const half*, const half*, float*, int, int);
+template __global__ void msa8::fromHeadsOutK<32, __nv_bfloat16>(const half*, const half*, const half*, float*, int, int);
+#endif

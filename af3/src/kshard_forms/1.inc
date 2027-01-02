@@ -115,9 +115,9 @@ template __global__ void pairmega::pairCondMegaBiasK<true>(const __grid_constant
 template __global__ void ptc::kMajorK<false>(__half const*, __half*, int, int, int);
 template __global__ void ptc::kMajorK<true>(__half const*, __half*, int, int, int);
 template __global__ void ptc::transTc<1>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __nv_bfloat16*, float const*, float const*, unsigned long);
-template __global__ void pwal::pwalK<32, false>(__half const*, __half const*, uint2 const*, uint2 const*, uint2 const*, float*, int, int, int, float const*);
-template __global__ void pwal::pwalK<64, false>(__half const*, __half const*, uint2 const*, uint2 const*, uint2 const*, float*, int, int, int, float const*);
-template __global__ void pwal::pwalK<64, true>(__half const*, __half const*, uint2 const*, uint2 const*, uint2 const*, float*, int, int, int, float const*);
+template __global__ void pwal::pwalK<32, false, float>(__half const*, __half const*, uint2 const*, uint2 const*, uint2 const*, float*, int, int, int, float const*);
+template __global__ void pwal::pwalK<64, false, float>(__half const*, __half const*, uint2 const*, uint2 const*, uint2 const*, float*, int, int, int, float const*);
+template __global__ void pwal::pwalK<64, true, float>(__half const*, __half const*, uint2 const*, uint2 const*, uint2 const*, float*, int, int, int, float const*);
 template __global__ void tc16::contractRK<4>(const __grid_constant__ tc16::ParamsR);
 template __global__ void tc16::contractRK<5>(const __grid_constant__ tc16::ParamsR);
 template __global__ void tc5a::flashTc<2, false>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);

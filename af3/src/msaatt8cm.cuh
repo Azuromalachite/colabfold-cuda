@@ -22,7 +22,7 @@ constexpr size_t smemOut() {
   return (size_t)CB * WD * LDB + (size_t)2 * (2 * R * LDB) + (CM == 64 ? 0 : (size_t)R * 68 * 4);
 }
 
-template <int CM, bool FUSE_LN = false>
+template <int CM, bool FUSE_LN = false, class MT = float>
 __global__ void __launch_bounds__(128, CM == 64 ? 4 : 2)
 vgToHeadsK(const half* __restrict__ ln, const float* __restrict__ msa,
            const float* __restrict__ gamma, const float* __restrict__ beta,
@@ -31,6 +31,7 @@ vgToHeadsK(const half* __restrict__ ln, const float* __restrict__ msa,
            int sc, int n, int ldw)
 #if LF_OWN(4)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   static_assert(CM == 64 || CM == 192, "msa8::vgToHeadsK supports CM=64 or CM=192");
   constexpr int BT = 4, LDA = CM * 2 + 16, KSTEPS = CM / 16, Q8 = CM / 8;
   const int j0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
@@ -86,10 +87,10 @@ vgToHeadsK(const half* __restrict__ ln, const float* __restrict__ msa,
         float v[SL * 4];
         float sum = 0.f;
         if (ok) {
-          const float4* src = reinterpret_cast<const float4*>(msa + ((size_t)s * n + j) * CM);
+          const size_t base4 = (((size_t)s * n + j) * CM) >> 2;
 #pragma unroll
           for (int sl = 0; sl < SL; ++sl) {
-            const float4 f = __ldg(src + sl * 16 + hl);
+            const float4 f = msaLoad4<MT>(msa, base4 + sl * 16 + hl);
             v[sl * 4 + 0] = f.x; v[sl * 4 + 1] = f.y; v[sl * 4 + 2] = f.z; v[sl * 4 + 3] = f.w;
             sum += (f.x + f.y) + (f.z + f.w);
           }
@@ -228,13 +229,14 @@ vgToHeadsK(const half* __restrict__ ln, const float* __restrict__ msa,
 ;
 #endif
 
-template <int CM>
+template <int CM, class MT = float>
 __global__ void __launch_bounds__(128, CM == 64 ? 4 : 2)
 fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
               const half* __restrict__ Wout, float* __restrict__ msa,
               int sc, int n)
 #if LF_OWN(0)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   static_assert(CM == 64 || CM == 192, "msa8::fromHeadsOutK supports CM=64 or CM=192");
   constexpr int BT = 4, CB = CM / 64, STAGE_B = 2 * R * LDB;
   const int i0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
@@ -349,7 +351,7 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
         for (int k = 0; k < 4; ++k) {
           const int r = rb0 + k * 8;
           if (s0 + r < sc) {
-            cur[k] = reinterpret_cast<const float4*>(msa + ((size_t)(s0 + r) * n + i) * CM + cb * 64)[c4];
+            cur[k] = msaLoad4<MT>(msa, ((((size_t)(s0 + r) * n + i) * CM + cb * 64) >> 2) + c4);
             add[k] = reinterpret_cast<const float4*>(sF + r * 68)[c4];
           }
         }
@@ -359,7 +361,7 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
           const int r = rb0 + k * 8;
           if (s0 + r < sc) {
             cur[k].x += add[k].x; cur[k].y += add[k].y; cur[k].z += add[k].z; cur[k].w += add[k].w;
-            reinterpret_cast<float4*>(msa + ((size_t)(s0 + r) * n + i) * CM + cb * 64)[c4] = cur[k];
+            msaStore4<MT>(msa, ((((size_t)(s0 + r) * n + i) * CM + cb * 64) >> 2) + c4, cur[k]);
           }
         }
       }
@@ -387,25 +389,58 @@ inline void runVgToHeads(const half* ln, const half* Wv, const half* Wg,
 
 inline void runVgToHeadsLn192(const float* msa, const float* gamma, const float* beta,
                               const half* Wv, const half* Wg,
-                              half* vh, half* gate, int sc, int n, int ldw) {
-  static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(vgToHeadsK<192, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemVg<192, true>())); attr = true; }
+                              half* vh, half* gate, int sc, int n, int ldw, bool m16 = false) {
   dim3 grid((unsigned)((ldw + 3) / 4), (unsigned)((sc + R - 1) / R));
-  pdlLaunch(vgToHeadsK<192, true>, grid, dim3(128), smemVg<192, true>(), (const half*)nullptr, msa, gamma, beta, Wv, Wg, vh, gate, sc, n, ldw);
+#if LF_MSA_BF16
+  if (m16) {
+    static LF_TLS bool attr16 = false;
+    if (!attr16) { CK(cudaFuncSetAttribute((vgToHeadsK<192, true, __nv_bfloat16>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemVg<192, true>())); attr16 = true; }
+    pdlLaunch(vgToHeadsK<192, true, __nv_bfloat16>, grid, dim3(128), smemVg<192, true>(), (const half*)nullptr, msa, gamma, beta, Wv, Wg, vh, gate, sc, n, ldw);
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
+#endif
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute((vgToHeadsK<192, true, float>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemVg<192, true>())); attr = true; }
+  pdlLaunch(vgToHeadsK<192, true, float>, grid, dim3(128), smemVg<192, true>(), (const half*)nullptr, msa, gamma, beta, Wv, Wg, vh, gate, sc, n, ldw);
   CK(cudaGetLastError());
 }
 
 inline void runFromHeadsOut(const half* oh, const half* gate, const half* Wout,
-                            float* msa, int sc, int n, int Cm = 64) {
+                            float* msa, int sc, int n, int Cm = 64, bool m16 = false) {
   dim3 grid((unsigned)((n + 3) / 4), (unsigned)((sc + R - 1) / R));
+#if LF_MSA_BF16
+  if (m16) {
+    if (Cm == 64) {
+      pdlLaunch(fromHeadsOutK<64, __nv_bfloat16>, grid, dim3(128), smemOut<64>(), oh, gate, Wout, msa, sc, n);
+    } else {
+      static LF_TLS bool attr192_16 = false;
+      if (!attr192_16) { CK(cudaFuncSetAttribute((fromHeadsOutK<192, __nv_bfloat16>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemOut<192>())); attr192_16 = true; }
+      pdlLaunch(fromHeadsOutK<192, __nv_bfloat16>, grid, dim3(128), smemOut<192>(), oh, gate, Wout, msa, sc, n);
+    }
+    CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)m16;
+#endif
   if (Cm == 64) {
-    pdlLaunch(fromHeadsOutK<64>, grid, dim3(128), smemOut<64>(), oh, gate, Wout, msa, sc, n);
+    pdlLaunch(fromHeadsOutK<64, float>, grid, dim3(128), smemOut<64>(), oh, gate, Wout, msa, sc, n);
   } else {
     static LF_TLS bool attr192 = false;
-    if (!attr192) { CK(cudaFuncSetAttribute(fromHeadsOutK<192>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemOut<192>())); attr192 = true; }
-    pdlLaunch(fromHeadsOutK<192>, grid, dim3(128), smemOut<192>(), oh, gate, Wout, msa, sc, n);
+    if (!attr192) { CK(cudaFuncSetAttribute((fromHeadsOutK<192, float>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemOut<192>())); attr192 = true; }
+    pdlLaunch(fromHeadsOutK<192, float>, grid, dim3(128), smemOut<192>(), oh, gate, Wout, msa, sc, n);
   }
   CK(cudaGetLastError());
 }
 
 }  // namespace msa8cm
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(4) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void msa8cm::vgToHeadsK<192, true, __nv_bfloat16>(const half*, const float*, const float*, const float*, const half*, const half*, half*, half*, int, int, int);
+#endif
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(0) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void msa8cm::fromHeadsOutK<64, __nv_bfloat16>(const half*, const half*, const half*, float*, int, int);
+template __global__ void msa8cm::fromHeadsOutK<192, __nv_bfloat16>(const half*, const half*, const half*, float*, int, int);
+#endif

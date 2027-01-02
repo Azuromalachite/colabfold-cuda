@@ -65,7 +65,7 @@ struct DeepMsaInputs {
   int n = 0, C = 0, Cm = 0, outerCh = 0;
   int rawRows = 0, numMsa = 0;
   bool chai = false, native = false, pairMixer = false, hasMsaBlocks = false, msaPairedBits = false;
-  bool fast = false, pair16 = false, hasProjBias = false;
+  bool fast = false, pair16 = false, msa16 = false, hasProjBias = false;
   int ccMajor = 0, cc = 0;
   bool hopperKernels = false, fp8TriHopper = false, fp8Tensor = false, allowApprox = false;
   bool fitsOpmOut80Smem = false;
@@ -124,7 +124,9 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
 
   const double pair = (double)in.n * in.n * in.C * 4;
   const double msaChannels = in.Cm + 3.0 + (in.msaPairedBits ? 1.0 : 0.0);
-  const double msa = (double)rows * in.n * msaChannels * 4;
+  const double msa = in.msa16
+      ? (double)rows * in.n * (in.Cm * 2.0 + (3.0 + (in.msaPairedBits ? 1.0 : 0.0)) * 4.0)
+      : (double)rows * in.n * msaChannels * 4;
   const int outerCh = in.hasMsaBlocks ? in.outerCh : 0;
   // For Chai-1, 4 B/elem in `operands` is intentionally conservative in `left` (matching HEAD),
   // even on sm_80+/sm_90+ fast paths whose grouped OPM allocates 2 B or 1 B per element.

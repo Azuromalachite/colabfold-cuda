@@ -61,6 +61,7 @@ template __global__ void bondTypeEmbedK<__nv_bfloat16>(float*, float const*, flo
 template __global__ void bondTypeEmbedK<float>(float*, float const*, float const*, float const*, unsigned long, int, unsigned long);
 template __global__ void centerNormStreamK<__half>(float const*, __half*, unsigned long, unsigned long, int, unsigned long, float const*, float const*, int, int);
 template __global__ void centerNormStreamK<float>(float const*, float*, unsigned long, unsigned long, int, unsigned long, float const*, float const*, int, int);
+template __global__ void chaiMsaEmbedK<float>(int const*, float const*, float const*, int const*, int const*, int, int, int const*, float const*, float const*, float const*, float*, unsigned long, int, int, int const*, int const*);
 template __global__ void chaiRelativeEncodingK<__nv_bfloat16>(int const*, int const*, int const*, int const*, int const*, int const*, float const*, float const*, float const*, float const*, float const*, float*, int, int);
 template __global__ void chaiRelativeEncodingK<float>(int const*, int const*, int const*, int const*, int const*, int const*, float const*, float const*, float const*, float const*, float const*, float*, int, int);
 template __global__ void concatIntoK<__half, false>(ConcatSpec<__half>, __half*);
@@ -179,12 +180,14 @@ template __global__ void maskedSumK<__nv_bfloat16>(float const*, float const*, u
 template __global__ void maskedSumK<float>(float const*, float const*, unsigned long, int, double const*, double*, double*);
 template __global__ void mpwa90::packMsaWeights16K<64>(float const*, float const*, float const*, __half*, __half*, __half*);
 template __global__ void mpwa90::packMsaWeightsK<64>(float const*, float const*, float const*, float const*, __half*, __half*, unsigned char*, float*);
-template __global__ void msa80::opmInWideK<128, false>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
-template __global__ void msa80::opmInWideK<128, true>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
-template __global__ void msa80::opmInWideK<192, false>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
-template __global__ void msa80::opmInWideK<192, true>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
-template __global__ void msa8cm::fromHeadsOutK<192>(__half const*, __half const*, __half const*, float*, int, int);
-template __global__ void msa8cm::fromHeadsOutK<64>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void msa80::fromHeadsOut128K<float>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void msa80::opmInWideK<128, false, float>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void msa80::opmInWideK<128, true, float>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void msa80::opmInWideK<192, false, float>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void msa80::opmInWideK<192, true, float>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
+template __global__ void msa8cm::fromHeadsOutK<192, float>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void msa8cm::fromHeadsOutK<64, float>(__half const*, __half const*, __half const*, float*, int, int);
+template __global__ void msaEmbedK<float>(int const*, float const*, float const*, float const*, float*, unsigned long, int, int, int, bool, float const*, int const*, int const*, int const*);
 template __global__ void msaFromHeadsK<__half>(__half const*, __half const*, __half*, int, int, int, int);
 template __global__ void msaFromHeadsK<float>(float const*, float const*, float*, int, int, int, int);
 template __global__ void msaFromHeadsRowsK<__half>(__half const*, __half const*, __half*, int, int, int, int, int, int);
