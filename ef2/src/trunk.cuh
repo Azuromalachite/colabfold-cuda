@@ -632,7 +632,7 @@ inline bool triangle8(float* pair, const float* mask, int L, int C, const std::s
 }
 template <class TA, class TP>
 inline bool triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
-                          cudaDataType ta, cudaDataType tp, const std::string& fuse) {      // (true: the output kernel ran transition `fuse` too)
+                          cudaDataType ta, cudaDataType tp, const std::string& fuse, bool keepLp16) {      // (true: the output kernel ran transition `fuse` too)
   // from 640 tokens a multiple of 16 for a bf16 contraction, as af3's (pairtrack.cuh): on the A100 the contraction is slower on an
   // odd multiple of 8. Below, the wider plane costs the fused kernels as much or more (A100, ESMFold2-Fast's trunk: 684 ms
   // against 630 at 200 tokens, 861 against 819 at 232, within 1% at most others)
@@ -680,7 +680,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #endif
       Lp = (C == 256 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : lp16;
 #else
-      Lp = (C == 256) ? tri8Pad120(lp16) : lp16;
+      Lp = (C == 256 && !keepLp16) ? tri8Pad120(lp16) : lp16;
 #endif
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
 #if LF_EF2_LD_PAD32_SM89
@@ -930,9 +930,10 @@ inline bool bf16Mma() {          // bf16 MMA: Ampere on (a T4's contraction stay
   static int major = ccMajor();
   return major >= 8;
 }
-inline bool triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing, const std::string& fuse = "") {
-  if (bf16Mma()) return triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF, fuse);
-  return triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F, fuse);
+inline bool triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
+                        const std::string& fuse, bool keepLp16) {
+  if (bf16Mma()) return triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF, fuse, keepLp16);
+  return triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F, fuse, keepLp16);
 }
 #include "transf8.cuh"
 // pair (bf16) += x (f32), four elements a thread: a T4's down projection, f32 a chunk of rows, into its 16-bit pair
@@ -1832,6 +1833,7 @@ inline bool blocks16Hopper(float* pair, const float* mask, int L, int C, const s
 }
 inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b) {
   std::string B = prefix + "/" + std::to_string(b) + "/";
+  bool keepLp16 = false;
   // on a card short of room, the triangles in output blocks where the whole forms would not fit with room
   // to spare (the transitions already go a chunk of rows at a time)
   if (FAST && shortPair((size_t)L * L, C)) {
@@ -1861,8 +1863,21 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
       planeF8 = (size_t)lp89 * lp89;
     }
 #endif
+    auto fitsF8 = [&]() {
+      auto fits = [&](size_t elems) { return roomFor(5 * elems * C, { "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod" }); };
+      if (fits(planeF8)) return true;
+#if LF_EF2_LPPAD_SM12 && !LF_EF2_PROD8_SM12 && !(LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU))
+      // Extra alignment alone need not force a blocked triangle. If only the
+      // original square fits, keep that pitch for both directions in this block.
+      if (planeF8 > plane16 && ccOf() == 120 && fits(plane16)) {
+        keepLp16 = true;
+        return true;
+      }
+#endif
+      return false;
+    };
     if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.ab90f8", "ftri.prod", "ftri.prod8" })
-        : f8 ? !roomFor(5 * planeF8 * C, { "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod" })
+        : f8 ? !fitsF8()
             : !roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
       if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
@@ -1890,8 +1905,8 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
       return;
     }
     if (blocks16Hopper(pair, mask, L, C, prefix, b, b + 1)) return;
-    triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
-    if (!triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false, B + "pairTransition/"))
+    triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true, "", keepLp16);
+    if (!triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false, B + "pairTransition/", keepLp16))
       transition256(pair, (size_t)L * L, C, B + "pairTransition/");
     return;
   }
