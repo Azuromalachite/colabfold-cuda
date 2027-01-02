@@ -4,6 +4,9 @@
     dev/gen_kshard_forms.py <port> <N> <object>        the object of kshard<N>_tu.cu compiled with --define=LF_KSHARD_EXPLICIT=0
     dev/gen_kshard_forms.py --check <port> <N> <object>        rc 1 if the list and the object's kernels differ
 
+For AF2 parts 7 and 8, pass the full part 7 object to both commands. The full
+part 8 is empty. Only explicit builds divide gridInK between the two parts.
+
 The kernels of a part are the same on every card from sm_80 on; an sm_7x device pass skips some, so generate from an object
 for sm_80 or later. A list that lacks a form does not break a build: build.sh compiles that part the full way and says so in
 its log.
@@ -142,6 +145,20 @@ def main(argv=None):
     own = made_in_headers()
     listed = [f for f in forms(obj, skip_cub=(os.path.normpath(port) == 'plm'))
               if re.sub(r'\s', '', f[len('template __global__ void '):].split('(')[0]) not in own]
+    header = f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.'
+    if os.path.normpath(port) == 'af2' and n in ('7', '8'):
+        # Without explicit instantiations all gridInK forms live in part 7.
+        # Reproduce the checked-in split in demangled order. Keep the first
+        # two forms in 7, then alternate between 7 and 8 (31 and 29 of 60).
+        grid = [f for f in listed if f.startswith('template __global__ void gridInK<')]
+        if not grid or len(grid) == len(listed):
+            sys.exit('AF2 parts 7 and 8 both need the full kshard7_tu.o (LF_KSHARD_EXPLICIT=0)')
+        part8 = set(grid[3::2])
+        listed = [f for f in listed if (f in part8) == (n == '8')]
+        if n == '7':
+            header = '// The kernels of kshard7_tu.cu (first half of gridInK + lnGemmK + outLn90K).'
+        else:
+            header = '// The kernels of kshard8_tu.cu (second half of gridInK under LF_KSHARD_EXPLICIT).'
     try:
         with open(path, encoding='utf-8') as f:
             before = f.read()
@@ -153,7 +170,7 @@ def main(argv=None):
     blocks, plain = guarded(before)
     blocks = [(b, fs) for b, fs in blocks if fs <= set(listed) or not fs & set(listed)]
     under = {f for b, fs in blocks for f in fs}
-    text = (f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.\n' +
+    text = (header + '\n' +
             ''.join(f + '\n' for f in listed if f not in under) + ''.join(b for b, fs in blocks))
     if check:
         old = set(plain) | {f for b, fs in guarded(before)[0] for f in fs if f not in under}

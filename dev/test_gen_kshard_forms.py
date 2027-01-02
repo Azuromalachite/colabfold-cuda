@@ -134,6 +134,30 @@ class TestGenKshardForms(unittest.TestCase):
             run(f[:3])                                   # (half a block: its forms go into the plain list)
             self.assertEqual(path.read_text(encoding='utf-8'), head + ''.join(x + '\n' for x in f[:3]))
 
+    def test_af2_grid_lists_share_one_full_object(self):
+        mod = _load_mod()
+        grid = ['template __global__ void gridInK<%02d>(int);' % i for i in range(60)]
+        shared = ['template __global__ void lnGemmK<1>(int);']
+        with tempfile.TemporaryDirectory() as td:
+            mod.ROOT = td
+            lists = Path(td) / 'af2' / 'src' / 'kshard_forms'
+            mod.forms = lambda obj, **_: grid + shared if obj == 'full7' else []
+            for n in ('7', '8'):
+                mod.main(['af2', n, 'full7'])
+                with self.assertRaises(SystemExit) as rc:
+                    mod.main(['--check', 'af2', n, 'full7'])
+                self.assertEqual(rc.exception.code, 0)
+                path = lists / (n + '.inc')
+                before = path.read_bytes()
+                with self.assertRaisesRegex(SystemExit, 'full kshard7'):
+                    mod.main(['af2', n, 'empty8'])
+                self.assertEqual(before, path.read_bytes())
+            a, b = [(lists / (n + '.inc')).read_text().splitlines()[1:] for n in ('7', '8')]
+            self.assertEqual((len(a), len(b)), (32, 29))
+            self.assertEqual(sorted(a + b), grid + shared)
+            self.assertEqual(b[:2], [grid[3], grid[5]])
+            self.assertIn(shared[0], a)
+
     def test_main_validates_cli_usage(self):
         mod = _load_mod()
         for bad_argv in ([], ['--check'], ['af3', '1'], ['--check', 'af3', '1'], ['af3', '1', 'a.o', 'extra']):

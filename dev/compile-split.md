@@ -154,6 +154,12 @@ LF_BUILD_WIDE=0 bash build.sh af3 --archs=80 --incremental
 python3 dev/fastcc/kernels.py --by-cubin "$tmp/full.o" cf-af3.kshard2_tu.o
 ```
 
+For **AF2 parts 7 and 8**, check or refresh both lists with the same full
+`cf-af2.kshard7_tu.o`. In a full build part 7 contains all the grid input
+kernels and part 8 is empty. The generator divides the grid input kernels
+between the two lists for explicit builds. Compare the full part 7 with the
+union of the two explicit parts.
+
 [The generator](gen_kshard_forms.py) uses `cuobjdump` and `c++filt`, then reads
 source declarations to recover `__grid_constant__`. Check any compiler retry in
 the build log before interpreting an equal comparison. Both objects could
