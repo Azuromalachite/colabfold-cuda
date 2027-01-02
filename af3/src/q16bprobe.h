@@ -38,13 +38,20 @@ static const half* q16bWiden(const half* qkvg, int n, int heads, size_t rows, fl
     Q_BYTES = false;
     return qkvg;
   }
-  static half* buf = nullptr; static size_t room = 0;
+  static LF_TLS half* buf = nullptr; static LF_TLS size_t room = 0;
   const size_t c = (size_t)n * n * heads * 32;
-  if (c > room) { CK(cudaMalloc(&buf, c * 2)); room = c; fprintf(stderr, "q16b: queries stored as bytes, n %d\n", n); }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (c > room) {
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    if (cap != cudaStreamCaptureStatusNone) CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    if (buf) { CK(cudaFree(buf)); buf = nullptr; room = 0; }
+    CK(cudaMalloc(&buf, c * 2)); room = c;
+    if (cap != cudaStreamCaptureStatusNone) CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    fprintf(stderr, "q16b: queries stored as bytes, n %d\n", n);
+  }
   q16bWidenK<<<8192, 256, 0, STREAM>>>(reinterpret_cast<const uint16_t*>(qkvg), reinterpret_cast<uint32_t*>(buf), c / 2);
   CK(cudaGetLastError());
-  static long calls = 0; static double seen = 0; seen += (double)c;
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));      // (no read-back while a graph is recorded)
+  static LF_TLS long calls = 0; static LF_TLS double seen = 0; seen += (double)c;
   if (++calls % 480 == 0 && cap == cudaStreamCaptureStatusNone) {      // (five passes of 48 blocks, both directions; an eager test path, so the wait does not matter)
     unsigned long long t = 0; if (cudaMemcpyFromSymbol(&t, Q16B_TOP, sizeof t) == cudaSuccess)
       fprintf(stderr, "q16b: %ld calls, %.4g queries, %llu at the top code\n", calls, seen, t);
