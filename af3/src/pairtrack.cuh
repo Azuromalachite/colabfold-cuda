@@ -5282,6 +5282,9 @@ __global__ void packJoinW2e4K(const half* __restrict__ w1, const half* __restric
 #endif
 #include "grid80.cuh"
 #include "grid16_80.cuh"
+#if LF_TRIATTN_CROSSQK_S2
+#include "crossqk_s2.cuh"
+#endif
 #include "gridout80.cuh"
 #include "grid128_80.cuh"
 struct GridJoinState {
@@ -6300,6 +6303,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       GridWideBias gridWideBias;
 #endif
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+      crossqk_sm80::LayerScope crossQkLayerScope;
+#endif
 #if LF_GRID_STRIP12_HOST
       for (size_t sIdx = stripActive ? 0 : (size_t)glo;
            stripActive ? (sIdx < stripSched.size()) : (sIdx < (size_t)ghi);
@@ -6494,6 +6500,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_GRID_IN_WIDE 1
 #endif
         const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && !wantGo12 && ccOf() == 120 && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
+#if LF_TRIATTN_CROSSQK_S2
+        bool crossQkPacked128 = false;
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         bool mla16Done = false, mla8Done = false;
         uint8_t* mlaQ8 = nullptr;
@@ -6561,9 +6570,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
           mla16Done = pairfuse80::FUSE_GIN.mla;
 #endif
+#if LF_TRIATTN_CROSSQK_S2
+          crossQkPacked128 = pairfuse80::FUSE_GIN.crossQkPacked;
+#endif
           pairfuse80::FUSE_GIN = {};
           vtDone = false;
         } else if (fusedColGin80 && whole && !kv8 && qkvgOut == pairfuse80::FUSE_GOUT_GIN.out && bias == pairfuse80::FUSE_GOUT_GIN.bias) {
+#if LF_TRIATTN_CROSSQK_S2
+          crossQkPacked128 = pairfuse80::FUSE_GOUT_GIN.crossQkPacked;
+#endif
           pairfuse80::FUSE_GOUT_GIN = {};
           vtDone = false;
         } else if (fusedRowGinG8 && whole && qkvgOut == f8a::FUSE_GIN_G8.out && kv8 == f8a::FUSE_GIN_G8.kv8 &&
@@ -6858,6 +6873,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           pair_mla::launchFg2r16Mla(qkvgOut, bias, stride, gathered, n, heads, scale, rows,
                                     n >= 3500 ? 4 : FA2_SW_SMALL, pair_mla::ovfDev(), STREAM);
           CK(cudaGetLastError());
+        } else
+#endif
+#if LF_TRIATTN_CROSSQK_S2
+        if (crossQkPacked128) {
+          // Producer (canArm128) verified approxAllowed(2), ccAllowed, !hasQBias, and !FLASH_QHI && !FLASH_QLO.
+          if (!crossqk_s2::runPacked32<half>(qkvgOut, bias, stride, gathered, n, heads, rows))
+            lfFailJob("crossqk_s2: packed C=128 consumer declined 3*Wd buffer");
         } else
 #endif
 #if LF_GRID_LINES
@@ -7325,6 +7347,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "gridrow.gathered", "gridrow16.gathered", "grid.kv8", "attn.vt8", "grid.sp." });
 #else
       if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8", "grid.sp." });
+#endif
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+      if (lean) releaseScratch({ "crossqk." });
 #endif
       if (mg::splitting(pair)) mg::exchange(tr, n, C, PAIR16 ? 2 : 4, n, 1);
       return;
@@ -8199,6 +8224,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
   bool deadPComputed = false, deadPUnavailable = false;
 #endif
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+  crossqk_sm80::LayerScope crossQkLayerScope2;
+#endif
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0) && defined(LF_AF3_MAIN_TU)
     ++sg80SafeChunks;
@@ -8344,6 +8372,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool trOutChunk = LF_GRID_DIRECT && tr && !RESIDUAL_UNTRANSPOSED && (!trOutWhole || mpfaWhole) && !GRID_JOIN.want;
     const bool trOut8Ok = trOutWhole || (trOutChunk && (rows % 16) == 0);
     bool made = false, g256K8 = false, ginPacked = false;
+#if LF_TRIATTN_CROSSQK_S2
+    bool crossQkPackedWide = false;
+#endif
 #if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
     ginw90::Short320 short320{};
 #endif
@@ -8890,6 +8921,35 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                    seer_sm89::canLaunchShape(n, heads, rows);
           seer_sm89::FuseScope seerFuseScope256(seerFuse256, scale);
 #endif
+#if LF_TRIATTN_CROSSQK_S2
+          const bool cqkWideElig = !wide8 && PAIR16 && !LF_PAIR_FP16 && !outBias && (MASK_ALL_ONES || !mask) &&
+              !FLASH_QHI && !FLASH_QLO && !hasW(pre + ".qBias") &&
+              (!tr || RESIDUAL_UNTRANSPOSED || trOutWhole || trOutChunk) &&
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+              !mpfaWant &&
+#endif
+#if LF_WIDE_F8_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+              !f8w12Active &&
+#endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
+              !spWide &&
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+              !spWideSafe &&
+#endif
+#endif
+#if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
+              !spD64 &&
+#endif
+#if LF_SEER_SM89 && LF_SEER_SM89_WIDE && LF_SEER_SM89_FUSE_GIN && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+              !seerFuse256 &&
+#endif
+              crossqk_s2::canRunWide<P16>(n, C, heads, D, Wd, stride, MASK_ALL_ONES || !mask, hasW(pre + ".qBias"));
+          if (cqkWideElig && crossqk_s2::runGrid16Packed(pair, pre, gateBias, qkvgOut, first ? bias : nullptr,
+                                                         n, C, stride, heads, Wd, scale, tr, tr && swapBias,
+                                                         first ? 0 : r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs)) {
+            crossQkPackedWide = true;
+          } else
+#endif
           grid16_80::runGrid16(pair, pre, gateBias, qkvgOut, first ? bias : nullptr, n, C, stride, heads, Wd,
                                tr, tr && swapBias, first ? 0 : r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs);
         }
@@ -9237,6 +9297,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
         if (!directDone) {
+#if LF_TRIATTN_CROSSQK_S2
+          if (crossQkPackedWide) {
+            // Producer (canRunWide) verified approxAllowed(2), ccAllowed, !hasQBias, and !FLASH_QHI && !FLASH_QLO.
+            const size_t orsCqk = trOut ? (size_t)Wd : (size_t)n * (size_t)Wd;
+            const size_t opsCqk = trOut ? (LF_GRID_DIRECT ? rows * (size_t)Wd : (size_t)n * (size_t)Wd) : (size_t)Wd;
+            if (!crossqk_s2::runPacked32<P16>(qkvgOut, bias, stride, g16, n, heads, rows, orsCqk, opsCqk))
+              lfFailJob("crossqk_s2: packed wide consumer declined 3*Wd buffer");
+            directDone = true;
+          } else
+#endif
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
           if (mpfaMade) {
             const size_t ors = trOut ? (size_t)Wd : (size_t)n * (size_t)Wd;
@@ -10094,6 +10164,15 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             pairfuse80::FUSE_GIN.mla = true;
           }
 #endif
+#if LF_TRIATTN_CROSSQK_S2
+          if (
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+              !pairfuse80::FUSE_GIN.mla &&
+#endif
+              crossqk_s2::canArm128(n, heads, D, stride, MASK_ALL_ONES || !mask, hasW(gPre + ".qBias"), FLASH_QHI || FLASH_QLO)) {
+            pairfuse80::FUSE_GIN.crossQkPrepTout = &crossqk_s2::prepTout128;
+          }
+#endif
         }
       }
     }
@@ -10462,6 +10541,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const float* colQb = hasW(colPre + ".gatingQueryBias") ? W(colPre + ".gatingQueryBias") : nullptr;
           pairfuse80::FUSE_GOUT_GIN = { true, false, swap, W(colPre + ".actNormScale"), W(colPre + ".actNormOffset"),
                                         Wh(colQkvg), Wh(colWb), colQb, nullptr, nullptr, n, heads, 0 };
+#if LF_TRIATTN_CROSSQK_S2
+          if (crossqk_s2::canArm128(n, heads, D, gridBiasStride(n), MASK_ALL_ONES || !mask, hasW(colPre + ".qBias"), FLASH_QHI || FLASH_QLO)) {
+            pairfuse80::FUSE_GOUT_GIN.crossQkPrepGout = &crossqk_s2::prepGout128;
+          }
+#endif
         }
       }
 #if LF_GRID_STRIP12_HOST
@@ -11057,6 +11141,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     mx8w12::FUSE_GOUT = {};
 #endif
     if (releaseBetween) releaseScratch({ "grid.", "mpfa." });
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+    if (releaseBetween) releaseScratch({ "crossqk." });
+#endif
   }
   if (!transDone) {
     if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')

@@ -2468,6 +2468,9 @@ void templateEmbedding(Trunk& t, float* out) {
     else addScaledK<<<blocks(pc4), 256, 0, STREAM>>>(summed, act, repeat, pairs * Ct);
     if (parked) {
       releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tr.", "st." });
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+      releaseScratch({ "crossqk." });
+#endif
       // the activation (one pass: the sum itself) relu'd, divided and taken to f16 before the pair comes home - beside the
       // pair the f32 activation was the card's limit (512 bytes a pair at 7,800 tokens), the f16 one 384
       reluScaleK<<<blocks(pc4), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
@@ -2479,6 +2482,9 @@ void templateEmbedding(Trunk& t, float* out) {
     if (shareParked) {    // (the stack's z^T and triangle shares first - only its activation is read from here: 16 GB of
                           //  them beside the share coming home was 0.1 GB too many a rank at 12,350 tokens on 4)
       releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tr.", "st." });
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+      releaseScratch({ "crossqk." });
+#endif
       mg::release({ "sh.tzT", "sh.bg", "sh.biasg" }, mg::FREE); actTS = nullptr;
       unparkShare(t); out = t.pair;
     }
@@ -4305,6 +4311,9 @@ void msaBlock(Trunk& t, int k, bool last) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
     if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "mpfa.", "ri.", "tr." });     // (the last block's: its levers took this room)
+#if defined(LF_TRIATTN_CROSSQK_SM80) && LF_TRIATTN_CROSSQK_SM80
+    if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "crossqk." });
+#endif
     groupedOuterProduct(t, B + ".outerProductMean", std::is_same_v<T, half>); stage("msa.opm");
     // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
     // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens

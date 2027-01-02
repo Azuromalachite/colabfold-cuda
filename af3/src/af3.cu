@@ -1316,6 +1316,9 @@ static int foldMain(int argc, char** argv) {
                                  approxAllowed(2) && !sparseAllowed() && hopperKernels();
 #endif
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
+#if LF_TRIATTN_CROSSQK_S2
+    crossqk_s2::warm();
+#endif
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
     pairfuse80_i8::V2_MODEL_ON = (LF_PAIRFUSE80_I8_V2_ALL != 0) || (LF_PAIRFUSE80_I8_ALL != 0) ||
                                  (ccOf() == 80 && m == "boltz2" && int8Asked());   // (6-seed FoldBench: sm_80 Boltz-2 alone; =2, per-bridge, RHAD128, or _V2_ALL=1 opt in locally)

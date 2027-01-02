@@ -44,6 +44,9 @@
 #ifndef LF_RF3_PAIRFUSE80
 #define LF_RF3_PAIRFUSE80 1
 #endif
+#ifndef LF_TRIATTN_CROSSQK_S2
+#define LF_TRIATTN_CROSSQK_S2 0
+#endif
 // 16-bit V2 M=128 bridges on Ada sm_89 (toutTin, toutGin, goutTrans; goutGin stays Ampere-only).
 #ifndef LF_PAIRFUSE80_F16_V2_SM89
 #define LF_PAIRFUSE80_F16_V2_SM89 1
@@ -1825,11 +1828,20 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ gLnScale, const float* __restrict__ gLnOffset,
              const half* __restrict__ Wq, const half* __restrict__ Wb, const float* __restrict__ qb,
              half* __restrict__ qkvgOut, half* __restrict__ biasOut,
+#if LF_TRIATTN_CROSSQK_S2
+             int n, int np, size_t cs, int heads, int biasStride, int nqG = 512)
+#else
              int n, int np, size_t cs, int heads, int biasStride)
+#endif
 #if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
+#if LF_TRIATTN_CROSSQK_S2
+  constexpr int C = 128, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, NC_G = 64;
+  const int NQ = nqG, nChunks = nqG >> 6, gateJ = nChunks - 2;
+#else
   constexpr int C = 128, NQ = 512, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, NC_G = 64;
+#endif
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;   // 8 KB
   constexpr size_t ST_G   = (size_t)C * NC_G * 2; // 16 KB (3 stages = 48 KB)
   extern __shared__ __align__(16) unsigned char smem[];
@@ -2041,6 +2053,21 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
     xa[2 * nC + 1][0] = hA[2]; xa[2 * nC + 1][1] = hB[2]; xa[2 * nC + 1][2] = hA[3]; xa[2 * nC + 1][3] = hB[3];
   }
 
+#if LF_TRIATTN_CROSSQK_S2
+  for (int j = 0; j < nChunks; ++j) {
+    const int st = (j + 1) % 3;
+    float2 qbv[8];
+    if (qb && j >= gateJ) {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) qbv[nt] = __ldg(reinterpret_cast<const float2*>(qb + (j - gateJ) * 64 + nt * 8 + tig * 2));
+    }
+    if (j + 1 < nChunks) cpWait<1>(); else cpWait<0>();
+    __syncthreads();
+    if (j + 2 < nChunks) issueG(j + 2, (j + 3) % 3);
+    else if (j == gateJ) {
+      const int kb0 = tid >> 1, cb0 = (tid & 1) * 8;
+      half* Wbs = WsG(gateJ % 3);
+#else
   for (int j = 0; j < 8; ++j) {
     const int st = (j + 1) % 3;
     float2 qbv[8];
@@ -2054,6 +2081,7 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
     else if (j == 6) {
       const int kb0 = tid >> 1, cb0 = (tid & 1) * 8;
       half* Wbs = WsG(0);
+#endif
       cpAsync16(Wbs + stageSw<16>(kb0, cb0), Wb + (size_t)kb0 * 16 + cb0, true);
       cpCommit();
     }
@@ -2072,7 +2100,11 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
         mma16816(acc[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
       }
     }
+#if LF_TRIATTN_CROSSQK_S2
+    if (qb && j >= gateJ) {
+#else
     if (qb && j >= 6) {
+#endif
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         acc[nt][0] += qbv[nt].x; acc[nt][1] += qbv[nt].y;
@@ -2095,9 +2127,15 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
       }
     }
   }
+#if LF_TRIATTN_CROSSQK_S2
+  cpWait<0>();
+  __syncthreads();
+  const half* Wbs = WsG(gateJ % 3);
+#else
   cpWait<0>();
   __syncthreads();
   const half* Wbs = WsG(0);
+#endif
   float bacc[2][4] = {};
   uint32_t fb[2][4];
   ldsm4t(fb[0], Wbs + stageSw<16>(kl, cl));
@@ -2149,11 +2187,20 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
              const float* __restrict__ gLnScale, const float* __restrict__ gLnOffset,
              const half* __restrict__ WqCol, const half* __restrict__ WbCol, const float* __restrict__ qbCol,
              half* __restrict__ qkvgCol, half* __restrict__ biasCol,
+#if LF_TRIATTN_CROSSQK_S2
+             int n, int heads, int biasStride, bool swapBias, int nqG = 512)
+#else
              int n, int heads, int biasStride, bool swapBias)
+#endif
 #if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if LF_TRIATTN_CROSSQK_S2
+  constexpr int C = 128, KS = 8, NC_G = 64;
+  const int NQ = nqG, nChunks = nqG >> 6, gateJ = nChunks - 2;
+#else
   constexpr int C = 128, NQ = 512, KS = 8, NC_G = 64;
+#endif
   constexpr size_t ST_G = (size_t)C * NC_G * 2; // 16 KB
   extern __shared__ __align__(16) unsigned char smem[];
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -2327,6 +2374,21 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
   }
 
   issueG(1, 2);
+#if LF_TRIATTN_CROSSQK_S2
+  for (int j = 0; j < nChunks; ++j) {
+    const int st = (j + 1) % 3;
+    float2 qbv[8];
+    if (qbCol && j >= gateJ) {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) qbv[nt] = __ldg(reinterpret_cast<const float2*>(qbCol + (j - gateJ) * 64 + nt * 8 + tig * 2));
+    }
+    if (j + 1 < nChunks) cpWait<1>(); else cpWait<0>();
+    __syncthreads();
+    if (j + 2 < nChunks) issueG(j + 2, (j + 3) % 3);
+    else if (j == gateJ) {
+      const int kb0 = tid >> 1, cb0 = (tid & 1) * 8;
+      half* Wbs = Ws(gateJ % 3);
+#else
   for (int j = 0; j < 8; ++j) {
     const int st = (j + 1) % 3;
     float2 qbv[8];
@@ -2340,6 +2402,7 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
     else if (j == 6) {
       const int kb0 = tid >> 1, cb0 = (tid & 1) * 8;
       half* Wbs = Ws(0);
+#endif
       cpAsync16(Wbs + stageSw<16>(kb0, cb0), WbCol + (size_t)kb0 * 16 + cb0, true);
       cpCommit();
     }
@@ -2358,7 +2421,11 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
         mma16816(acc[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
       }
     }
+#if LF_TRIATTN_CROSSQK_S2
+    if (qbCol && j >= gateJ) {
+#else
     if (qbCol && j >= 6) {
+#endif
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         acc[nt][0] += qbv[nt].x; acc[nt][1] += qbv[nt].y;
@@ -2381,9 +2448,15 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
       }
     }
   }
+#if LF_TRIATTN_CROSSQK_S2
+  cpWait<0>();
+  __syncthreads();
+  const half* Wbs = Ws(gateJ % 3);
+#else
   cpWait<0>();
   __syncthreads();
   const half* Wbs = Ws(0);
+#endif
   float bacc[2][4] = {};
   uint32_t fb[2][4];
   ldsm4t(fb[0], Wbs + stageSw<16>(kl, cl));
@@ -3023,6 +3096,12 @@ struct FuseGinState {
 #if LF_PAIR_MLA
   bool mla = false;
 #endif
+#if LF_TRIATTN_CROSSQK_S2
+  bool crossQkPacked = false;
+  bool (*crossQkPrepTout)(const __nv_bfloat16*, const float*, const float*, const half*, const half*,
+                          const float*, const float*, const float*, const half*,
+                          int, int, size_t, int, int, const half**) = nullptr;
+#endif
 };
 struct FuseGoutGinState {
   bool want = false, done = false, swapBias = false;
@@ -3034,6 +3113,12 @@ struct FuseGoutGinState {
   half* out = nullptr;
   half* bias = nullptr;
   int n = 0, heads = 0, stride = 0;
+#if LF_TRIATTN_CROSSQK_S2
+  bool crossQkPacked = false;
+  bool (*crossQkPrepGout)(const half*, const half*, const float*, const float*,
+                          const float*, const float*, const half*,
+                          int, int, const half**) = nullptr;
+#endif
 };
 struct FuseTransState {
   bool want = false;
@@ -3399,10 +3484,28 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
     if (m128WavesOk(ctas128)) {
       if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
       const half* woutt = triangleOutTiles(Wout, 128, 32);
+#if LF_TRIATTN_CROSSQK_S2
+      FUSE_GIN.crossQkPacked = false;
+      const half* cqkWq = FUSE_GIN.Wq;
+      int cqkNq = 512;
+      if (FUSE_GIN.crossQkPrepTout && Kout == 128) {
+        const half* w384 = nullptr;
+        if (FUSE_GIN.crossQkPrepTout(prod, cnScale, cnOffset, Wout, t2In, pair,
+                                     FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq,
+                                     n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, &w384) && w384) {
+          cqkWq = w384; cqkNq = 384; FUSE_GIN.crossQkPacked = true;
+        }
+      }
+      toutGin80V2K<<<(unsigned)ctas128, 256, SMEM_TOUT_GIN_V2, STREAM>>>(
+          prod, cnScale, cnOffset, woutt, t2In, pair, FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset,
+          cqkWq, FUSE_GIN.Wb, FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,
+          n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, cqkNq);
+#else
       toutGin80V2K<<<(unsigned)ctas128, 256, SMEM_TOUT_GIN_V2, STREAM>>>(
           prod, cnScale, cnOffset, woutt, t2In, pair, FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset,
           FUSE_GIN.Wq, FUSE_GIN.Wb, FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,
           n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride);
+#endif
       FUSE_GIN.done = true;
       return true;
     }
@@ -3472,10 +3575,28 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
     const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((n + 15) / 16);
     if (m128WavesOk((size_t)gx * gy)) {
       const dim3 grid(gx, gy, 1u);
+#if LF_TRIATTN_CROSSQK_S2
+      FUSE_GOUT_GIN.crossQkPacked = false;
+      const half* cqkWqCol = FUSE_GOUT_GIN.WqCol;
+      int cqkNqCol = 512;
+      if (FUSE_GOUT_GIN.crossQkPrepGout) {
+        const half* w384 = nullptr;
+        if (FUSE_GOUT_GIN.crossQkPrepGout(gatheredRow, WoutRow, obRow, pair,
+                                          FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
+                                          FUSE_GOUT_GIN.WqCol, n, heads, &w384) && w384) {
+          cqkWqCol = w384; cqkNqCol = 384; FUSE_GOUT_GIN.crossQkPacked = true;
+        }
+      }
+      goutGin80V2K<<<grid, 256, SMEM_GOUT_GIN_V2, STREAM>>>(
+          gatheredRow, WoutRow, obRow, pair, FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
+          cqkWqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol, qkvgCol, biasCol,
+          n, heads, stride, FUSE_GOUT_GIN.swapBias, cqkNqCol);
+#else
       goutGin80V2K<<<grid, 256, SMEM_GOUT_GIN_V2, STREAM>>>(
           gatheredRow, WoutRow, obRow, pair, FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
           FUSE_GOUT_GIN.WqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol, qkvgCol, biasCol,
           n, heads, stride, FUSE_GOUT_GIN.swapBias);
+#endif
       FUSE_GOUT_GIN.done = true;
       FUSE_GOUT_GIN.out = qkvgCol;
       FUSE_GOUT_GIN.bias = biasCol;
