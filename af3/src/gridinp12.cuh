@@ -552,6 +552,42 @@ inline int waveWarps(unsigned tiles, int sms) {
   return !LF_GRID_IN_WAVES || sms >= 114 || tiles <= (unsigned)sms * WARPS || tiles > (unsigned)sms * 16 ? 0 : (int)((tiles + sms - 1) / sms);
 }
 constexpr size_t fatSmem(int warps) { return STAGE + (size_t)warps * 16 * C * 2; }
+inline bool linesSmsOk(int cc, int sms) {
+  const bool hiLines = LF_GRID_LINES && LF_GRID_LINES_HI_SM12 && !LF_PAIR_FP16 && cc == 120 && sms >= 170;
+  return ((cc == 120 || (LF_GRID_Q8_SM121 && cc == 121)) && sms < 114) || hiLines;
+}
+LF_ONCE_H bool linesReady()
+#if LF_BODY_H
+{
+  if (!fitsSmem(SMEM)) return false;
+  static LF_TLS int ptx = -1;
+  if (ptx < 0) {
+    if (capturingNow()) return false;                    // (a kernel first met inside a capture is refused in the graph; pass 0 is eager)
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInPK<true>)); ptx = a.ptxVersion;
+    if (ptx == 120 || (LF_GRID_Q8_SM121 && ptx == 121)) { smemAttr(gridInPK<true>, SMEM); smemAttr(gridInPK<false>, SMEM); }
+    if (LF_GRID_IN_WAVES && (ptx == 120 || (LF_GRID_Q8_SM121 && ptx == 121)) && fitsSmem(fatSmem(16))) { smemAttr((gridInPK<true, true>), fatSmem(16)); smemAttr((gridInPK<false, true>), fatSmem(16)); }
+  }
+  return ptx == 120 || (LF_GRID_Q8_SM121 && ptx == 121);
+}
+#else
+;
+#endif
+// Shared producer preflight for Q8 LINES (gp12::gridInPK): called before allocating compact buffers
+// and again inside gp12::run so allocation and dispatch cannot disagree (declines 114..169 SM band,
+// unprobed capture, missing PTX, and misaligned inputs).
+inline bool canRunLines(const void* pair, const void* lnScale, const void* lnOffset, const void* Wq,
+                        const void* Wb, const void* bias, int n, int heads, int stride,
+                        const void* out = nullptr, const void* kv8 = nullptr, const void* vt8 = nullptr) {
+  if (!linesSmsOk(ccOf(), gemm16Sms()) || n < minTokens(n)) return false;
+  if (bias && (heads > 8 || (stride & 7) != 0 || !Wb)) return false;
+#if LF_GRID_LINES
+  if (!flash8LinesReady(n, 4)) return false;
+#endif
+  if ((((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb |
+        (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15u) != 0)
+    return false;
+  return linesReady();
+}
 // the whole call or nothing (false: gridInK). want: what gridInAt has settled - VT16, NOGATE, a bf16 pair, e4m3 or f16 queries, f32 sums
 LF_ONCE_H bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                 const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs)
@@ -561,6 +597,7 @@ LF_ONCE_H bool run(const float* pair, const float* lnScale, const float* lnOffse
   if (GRID_Q8.qgPack) return false;
 #endif
 #if LF_GRID_IN_P12_Q16
+  if (GRID_Q8.linesOnly && qs == 0.f) return false;
   if (qs == 0.f) {
     if (ccMajor() != 12 || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
     if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
@@ -579,22 +616,11 @@ LF_ONCE_H bool run(const float* pair, const float* lnScale, const float* lnOffse
     return true;
   }
 #endif
-  const int sms = gemm16Sms();
-  const bool hiLines = LF_GRID_LINES && LF_GRID_LINES_HI_SM12 && !LF_PAIR_FP16 && sms >= 170;
-  if ((ccOf() != 120 && !(LF_GRID_Q8_SM121 && ccOf() == 121)) || !(sms < 114 || hiLines) || qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
-  if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
+  if (qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8) return false;
 #if LF_GRID_LINES
-  if (!GRID_Q8.takesLines || !flash8LinesReady(n, 4)) return false;
+  if (!GRID_Q8.takesLines) return false;
 #endif
-  if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
-  static LF_TLS int ptx = -1;
-  if (ptx < 0) {
-    if (capturingNow()) return false;                    // (a kernel first met inside a capture is refused in the graph; pass 0 is eager)
-    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInPK<true>)); ptx = a.ptxVersion;
-    if (ptx == 120 || (LF_GRID_Q8_SM121 && ptx == 121)) { smemAttr(gridInPK<true>, SMEM); smemAttr(gridInPK<false>, SMEM); }
-    if (LF_GRID_IN_WAVES && (ptx == 120 || (LF_GRID_Q8_SM121 && ptx == 121)) && fitsSmem(fatSmem(16))) { smemAttr((gridInPK<true, true>), fatSmem(16)); smemAttr((gridInPK<false, true>), fatSmem(16)); }
-  }
-  if (ptx != 120 && !(LF_GRID_Q8_SM121 && ptx == 121)) return false;
+  if (!canRunLines(pair, lnScale, lnOffset, Wq, Wb, bias, n, heads, stride, out, kv8, vt8)) return false;
   const unsigned g = (unsigned)(rows / n), tiles = g * (((unsigned)n + 15) / 16), grid = (tiles + WARPS - 1) / WARPS;
   const int fat = fitsSmem(fatSmem(16)) ? waveWarps(tiles, gemm16Sms()) : 0;
   auto go = [&](auto B) {

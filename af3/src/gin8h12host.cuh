@@ -93,6 +93,7 @@ LF_ONCE_H bool run(const float* pair, const std::string& pre, const std::string&
 #if LF_GRID_QG_PACK
   if (GRID_Q8.qgPack) return false;
 #endif
+  if (GRID_Q8.linesOnly) return false;
   const size_t wHi = whi < rows ? whi : rows;
   const int cc = ccOf();
   if (C != 128 || !kv8 || wide || (vt8 && (n < 240 || q0 % n || rows % n || wlo % n)) ||
