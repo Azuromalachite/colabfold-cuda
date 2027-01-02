@@ -5114,6 +5114,16 @@ inline constexpr float ZEROYBH_INV_SCALE = 1.0f / 32768.0f;
 inline constexpr float ZEROYBH_MAX_VAL = 8192.0f;           // 7 * 8192 * 32768 = 1.879e9 < INT32_MAX
 inline constexpr int32_t ZEROYBH_MAX_Q = (int32_t)(ZEROYBH_MAX_VAL * ZEROYBH_SCALE);
 static_assert((int64_t)TOPK * (int64_t)ZEROYBH_MAX_Q <= INT32_MAX, "Q15 int32 atomic headroom");
+#if LF_OFOLD_MOE_ZEROYBH_Q15_65504
+inline constexpr float ZEROYBH_HALF_MAX = 65504.0f;       // max finite IEEE-754 FP16
+inline constexpr float ZEROYBH_Q15_MAX_F = 2147483520.0f; // largest float <= INT32_MAX
+inline constexpr int32_t ZEROYBH_Q15_MAX_I32 = 2147483520;
+// 7 normalized slots (sum wg <= 1 + eps) with |u_k| <= 65504 stay <= 2,146,435,072 + ~eps < INT32_MAX (1,048,575 Q15 headroom).
+static_assert((int64_t)65504 * (int64_t)32768 + (int64_t)TOPK <= (int64_t)INT32_MAX,
+              "Q15 65504 normalized 7-slot int32 headroom");
+static_assert((int64_t)ZEROYBH_Q15_MAX_I32 <= (int64_t)INT32_MAX,
+              "Q15 65504 clamp fits signed int32");
+#endif
 
 // Keeps assign80K untouched for moe120_mx8; additionally records routing weight wsel[t] into slotW[s].
 __global__ void __launch_bounds__(128)
@@ -5457,6 +5467,36 @@ groupedDown80I8W6ZeroYbhK(const int8_t* __restrict__ Hb, const float* __restrict
           const int cl = it * 32 + lane;
           const int gc = n0 + cl;
           if (fullN || gc < N) {
+#if LF_OFOLD_MOE_ZEROYBH_Q15_65504
+            const float u = epiPtr[rl * EPI_LD + cl] * w3sReg[it];
+            float val;
+            if (__builtin_expect(fabsf(u) <= ZEROYBH_HALF_MAX, 1)) {
+              val = u * wg;
+            } else {
+              // Rare path: |u| > 65504, Inf, or NaN. Match YbH FP16 RN rounding BEFORE multiplying by wg
+              // (65505..65519.99609375 -> 65504; >=65520 -> Inf; Inf * 0 -> NaN).
+              val = __half2float(__float2half_rn(u)) * wg;
+            }
+            const float qf = val * ZEROYBH_SCALE;
+            if (__builtin_expect(fabsf(qf) <= ZEROYBH_Q15_MAX_F, 1)) {
+              const int32_t q = __float2int_rn(qf);
+              if (q != 0) {
+                asm volatile("red.global.add.s32 [%0], %1;" :: "l"(dstRow + cl), "r"(q) : "memory");
+              }
+            } else {
+              const bool isNan = !(val == val);
+              const bool isInf = !isNan && isinf(val);
+              if (isNan || isInf) {
+                const uint32_t cls = isNan ? 3u : (val > 0.f ? 1u : 2u);
+                if (nfRow) atomicOr(nfRow + (gc >> 4), cls << ((gc & 15) * 2));
+                if (dOvf) atomicOr(dOvf, 1);
+              } else {
+                const int32_t qClamp = (val > 0.f) ? ZEROYBH_Q15_MAX_I32 : -ZEROYBH_Q15_MAX_I32;
+                asm volatile("red.global.add.s32 [%0], %1;" :: "l"(dstRow + cl), "r"(qClamp) : "memory");
+                if (dOvf) atomicOr(dOvf, 2);
+              }
+            }
+#else
             const float val = epiPtr[rl * EPI_LD + cl] * w3sReg[it] * wg;
             if (__builtin_expect(!(fabsf(val) <= ZEROYBH_MAX_VAL), 0)) {
               const bool isNan = !(val == val);
@@ -5476,6 +5516,7 @@ groupedDown80I8W6ZeroYbhK(const int8_t* __restrict__ Hb, const float* __restrict
                 asm volatile("red.global.add.s32 [%0], %1;" :: "l"(dstRow + cl), "r"(q) : "memory");
               }
             }
+#endif
           }
         }
       }
