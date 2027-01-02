@@ -52,14 +52,6 @@ inline void tokBiasE8Exact(int n) {
 #ifndef LF_TOK_LONG_HACC
 #define LF_TOK_LONG_HACC 1
 #endif
-// ORBIT's 144-block order on 132 SMs. 0 keeps stock dispatch, 1 selects
-// the ordinary 5s3q reader, 2 selects it and moves each head's last pair to the end.
-#ifndef LF_TOK_5S3Q_PAIR_LAST
-#define LF_TOK_5S3Q_PAIR_LAST 0
-#endif
-#if LF_TOK_5S3Q_PAIR_LAST < 0 || LF_TOK_5S3Q_PAIR_LAST > 2
-#error "LF_TOK_5S3Q_PAIR_LAST must be 0, 1 or 2"
-#endif
 #include "chai_qkv_nogate.h"
 #if LF_CHAI_QKV_NOGATE
 inline bool qkvNoGateTakes(int n, int heads, size_t rows, int sms, bool approx, bool allowHacc) {
@@ -229,9 +221,6 @@ struct Params {
 #endif
 #if (LF_TOK_2X2_SHARED == 2 || LF_TOK_7WG_SHARED) && LF_TOK_TAIL2
   bool outByte = false;   // host decision in the padding before pvOvf
-#endif
-#if LF_TOK_5S3Q_PAIR_LAST == 2
-  bool deferLastPair = false;  // last free byte before pvOvf with noGate and outByte
 #endif
   unsigned* pvOvf = nullptr;
 };
@@ -7122,14 +7111,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-#if LF_TOK_5S3Q_PAIR_LAST == 2
-  // 16 heads of 9 blocks. Issue slots 0..7 for every head, then slot 8.
-  // Both the bias preload and the reader use the resulting h and qt0.
-  const int block = (int)blockIdx.x;
-  const int item = p.deferLastPair ? (block < 128 ? block + (block >> 3) : 9 * (block - 128) + 8) : block;
-#else
   const int item = (int)blockIdx.x;
-#endif
   if (item >= p.items) return;
   const int h = item / perH, loc = item - h * perH;
   const bool isPair = (loc >= nTri);
@@ -10078,20 +10060,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #ifndef LF_TOK_5S3Q_EXACT
 #define LF_TOK_5S3Q_EXACT 1
 #endif
-#if LF_TOK_5S3Q_PAIR_LAST
-    // These lengths normally miss the 88% wave-fill gate (144/264).
-    // Check the current device here, as the cached sms can belong to another device.
-    bool pairTrial = false;
-    if (QT == 25 || QT == 26) {
-      int dev, activeSms;
-      CK(cudaGetDevice(&dev));
-      CK(cudaDeviceGetAttribute(&activeSms, cudaDevAttrMultiProcessorCount, dev));
-      pairTrial = activeSms == 132;
-    }
-    const bool qt5s3qLong = ((QT > 22 && QT <= 64) && eff5s3Ok) || pairTrial;
-#else
     const bool qt5s3qLong = (QT > 22 && QT <= 64) && eff5s3Ok;
-#endif
     const bool qt5s3q = (QT == 19) || (LF_TOK_5S3Q_EXACT && sms >= 128 && QT >= 20 && QT <= 22) || qt5s3qLong;
     // On 132 SMs, allow last < 48 in tok90_5s3qK for QT=20,21 (all modes: -81ms/-31ms 6/6) and QT=22 (non---approx:
     // -13.6ms 6/6; keeping QT=22 --approx on 7wgCoverK preserves 100% SHA-256 bit-exactness). SHORT_LAST=false keeps
@@ -10104,9 +10073,6 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     const bool want5s3q = (useAp || (LF_TOK_5S3Q_EXACT && (QT <= 22 || sms >= 128))) && lastOk5s3q &&
                           ((tok5s3qEnv >= 2 && QT >= 10) || (tok5s3qEnv == 1 && qt5s3q));
     if (want5s3q) {
-#if LF_TOK_5S3Q_PAIR_LAST == 2
-      p.deferLastPair = pairTrial;
-#endif
       p.biasPre = biasPreH && biasPre5sH && TOK90_BIASPRE;
       const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;
       p.items = heads * perH;
