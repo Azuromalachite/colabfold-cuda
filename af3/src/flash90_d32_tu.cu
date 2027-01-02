@@ -8,6 +8,10 @@
 #if LF_Q16_BYTES == 2
 #include "q16bprobe.h"
 #endif
+#if LF_O16_BYTES == 2
+#define LF_O16B_TU
+#include "o16bprobe.h"
+#endif
 
 namespace fl90 {
 
