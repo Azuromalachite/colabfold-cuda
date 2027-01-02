@@ -37,6 +37,7 @@
 #endif
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
 #include "colpack16_90.h"  // (Hopper exact 16-bit: Weight-resident QKVG + FP32-accum packed ColAttn, LF_AF2_COLPACK16)
+#include "coltr90_e8_host.cuh"  // (Hopper --approx=2: 0-ULP fused E4M3 ColAttn OutProj + MSA Transition, LF_AF2_COLTR90_E8HACC)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
 #include "af2_msa_ada.h"   // (Ada sm_89: FP8 Main MSA16 Row/Col Attention + Fused ColOut & Transition, LF_AF2_MSA_ADA)
@@ -1436,6 +1437,12 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
           msa90::runColQkvgE8(xn8, wq8, w.qkvgBias + 3 * Wp, qkvg8, rows);
           msa90::runColFlashE8(qkvg8, o8, L, rowsN, w.H, 1.f / sqrtf((float)w.D));
         }
+        if constexpr (LF_AF2_COLTR90_E8HACC) {
+          if (useColPack) {
+            const auto pl = coltr90_e8::prepare(P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), S + "msa_transition", blk, live, rowsN, C, Wp);
+            if (coltr90_e8::canRun(pl, o8, wo8)) { coltr90_e8::run(pl, o8, wo8, P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), live); transitionDone = true; return; }
+          }
+        }
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         msa90::runOutLnE8(o8, wo8, P(A + "/attention/output_b", blk), m16,
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live, useColPack ? 0 : 2, rowsN, L);
@@ -1607,7 +1614,7 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
           return;
         }
 #endif
-        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
+        F8* xt = scratch<F8>(F8_TR_LN, LF_AF2_COLTR90_E8HACC ? live * C : rows * C);
         outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
