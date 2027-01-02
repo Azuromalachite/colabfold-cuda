@@ -300,7 +300,7 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     foldLnK<<<C, C, 0, side>>>(w, g, b, bias0, t, bias, drop);
     CK(cudaStreamSynchronize(side));
   }
