@@ -1091,7 +1091,7 @@ inline void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, i
     if (outBias) launchAddBiasK(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, false));
   }
-  releaseIfShort(n, C, { "grid." });
+  releaseIfShort(n, C, { "grid.", "mpfa." });
 }
 // A pairformer block's pair updates on the sharded pair z (this rank's slab); zT a slab-sized buffer for z^T, made
 // (shared, as zTName) the first time a form here wants it - the fused forms on a card short of room never do
