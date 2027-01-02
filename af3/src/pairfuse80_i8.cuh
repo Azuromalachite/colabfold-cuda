@@ -1580,6 +1580,9 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
   auto stageOff = [&](int it) -> size_t {
     return (size_t)(it < abPairs ? (2 * it) : (16 + 2 * (it - abPairs))) * 4096u;
   };
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  uint32_t nfAcc = 0u;
+#endif
 
   for (int it = 0; it < steps; ++it) {
     const int st = it & 1;
@@ -1625,14 +1628,17 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
         const size_t at = (size_t)chGlob * cs + row0 + r8;
         const uint4 va = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
         const uint4 vb = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+        // Keep 128-bit coalesced STG.E.128 (reading .x/.y/.z/.w after operator= scalarizes under -O1).
+        asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(aIn + at), "r"(va.x), "r"(va.y), "r"(va.z), "r"(va.w));
+        asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(bIn + at), "r"(vb.x), "r"(vb.y), "r"(vb.z), "r"(vb.w));
+        // Branchless per-bf16-lane exp==0xff check (zero carry across halves since bit 15 of masked word is 0).
+        auto badP = [](uint32_t u) { return ((u & 0x7f807f80u) + 0x00800080u) & 0x80008000u; };
+        nfAcc |= badP(va.x) | badP(va.y) | badP(va.z) | badP(va.w) |
+                 badP(vb.x) | badP(vb.y) | badP(vb.z) | badP(vb.w);
+#else
         *reinterpret_cast<uint4*>(aIn + at) = va;
         *reinterpret_cast<uint4*>(bIn + at) = vb;
-#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
-        if (ovf) {
-          auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
-          if (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w) ||
-              badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w)) atomicExch(ovf, 1u);
-        }
 #endif
       }
     } else {
@@ -1671,6 +1677,9 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
       }
     }
   }
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  if (ovf && nfAcc) atomicExch(ovf, 1u);
+#endif
 #else
   (void)prod; (void)cnScale; (void)cnOffset; (void)wOutPack; (void)t2; (void)pair; (void)mask;
   (void)inLnScale; (void)inLnOffset; (void)wInPack; (void)aIn; (void)bIn; (void)n; (void)np; (void)cs; (void)abLim;
