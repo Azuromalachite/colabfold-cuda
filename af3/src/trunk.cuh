@@ -375,6 +375,7 @@ __global__ void chaiChainHitK(const int* rows, const float* msaMask, const int* 
 #else
 ;
 #endif
+template <class MT = float>
 __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restrict__ deletion,
                               const float* __restrict__ msaMask, const int* __restrict__ asymId,
                               const int* __restrict__ chainHit, int chains, int pairedRows,
@@ -384,6 +385,7 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
                               const int* __restrict__ source = nullptr, const int* __restrict__ pairedCell = nullptr)
 #if LF_OWN(0)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= count * c4) return;
@@ -405,11 +407,11 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
     float4 wc = (code >= 0 && code < 32) ? __ldg(reinterpret_cast<const float4*>(Wmsa + (size_t)(9 + code) * C + c))
                                          : make_float4(0.f, 0.f, 0.f, 0.f);
     float4 fs = __ldg(reinterpret_cast<const float4*>(fromSingle + (size_t)token * C + c));
-    reinterpret_cast<float4*>(msa)[t4] = make_float4(
+    msaStore4<MT>(msa, t4, make_float4(
       (b4.x + wp.x + ws.x + ad * w7.x + cd * w8.x + wc.x) + fs.x,
       (b4.y + wp.y + ws.y + ad * w7.y + cd * w8.y + wc.y) + fs.y,
       (b4.z + wp.z + ws.z + ad * w7.z + cd * w8.z + wc.z) + fs.z,
-      (b4.w + wp.w + ws.w + ad * w7.w + cd * w8.w + wc.w) + fs.w);
+      (b4.w + wp.w + ws.w + ad * w7.w + cd * w8.w + wc.w) + fs.w));
     return;
   }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -429,7 +431,7 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
           + atanf(d / 3.f) * (2.f / 3.14159265358979f) * Wmsa[(size_t)7 * C + c]
           + fminf(fmaxf(d, 0.f), 1.f) * Wmsa[(size_t)8 * C + c]
           + (code >= 0 && code < 32 ? Wmsa[(size_t)(9 + code) * C + c] : 0.f);
-  msa[t] = v + fromSingle[(size_t)token * C + c];
+  msaStore1<MT>(msa, t, v + fromSingle[(size_t)token * C + c]);
 }
 #else
 ;
@@ -439,12 +441,14 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
 // (width 35: an is_paired column, set on the query row (row < n) only where `pairedQuery` - boltz2
 // says yes, rosettafold3 carries the column and leaves it zero - and only on a pass whose draw kept the query
 // (`queryDrawn`, read on the device: a recycle pass replays as a captured graph, which would bake an argument)
+template <class MT = float>
 __global__ void msaEmbedK(const int* rows, const float* deletion, const float* Wmsa, const float* fromTarget,
                           float* msa, size_t count, int n, int C, int width, bool pairedQuery,
                           const float* dnMsa = nullptr, const int* isDna = nullptr, const int* queryDrawn = nullptr,
                           const int* pairedCell = nullptr)
 #if LF_OWN(0)
 {
+  if constexpr (std::is_same_v<MT, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   if (queryDrawn && !*queryDrawn) pairedQuery = false;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -469,7 +473,7 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
       float4 dn = *reinterpret_cast<const float4*>(dnMsa + c);
       v.x += dn.x; v.y += dn.y; v.z += dn.z; v.w += dn.w;
     }
-    reinterpret_cast<float4*>(msa)[t4] = v;
+    msaStore4<MT>(msa, t4, v);
     return;
   }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -482,10 +486,14 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
   if (width > 34 && (pairedCell ? pairedCell[row] != 0 : pairedQuery && row < (size_t)n)) v += Wmsa[(size_t)34 * C + c];
   // boltz2's DN row: Boltz's DNA unknown, where a DNA column reads class 30 (af3-any-model's boltz2_dn_msa)
   if (dnMsa && isDna && code == 30 && isDna[token]) v += dnMsa[c];
-  msa[t] = v + fromTarget[(size_t)token * C + c];
+  msaStore1<MT>(msa, t, v + fromTarget[(size_t)token * C + c]);
 }
 #else
 ;
+#endif
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(0) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void chaiMsaEmbedK<__nv_bfloat16>(const int*, const float*, const float*, const int*, const int*, int, int, const int*, const float*, const float*, const float*, float*, size_t, int, int, const int*, const int*);
+template __global__ void msaEmbedK<__nv_bfloat16>(const int*, const float*, const float*, const float*, float*, size_t, int, int, int, bool, const float*, const int*, const int*, const int*);
 #endif
 
 #ifndef LF_MOL1_MSA_NARROW
@@ -524,6 +532,7 @@ struct Trunk {
   bool inPlaceRecycle = false;         // the recycled pair is t.pair (makeTrunk)
   bool prevRow = false;                // t.prevPair is one zero row (prevPairOneRow)
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
+  bool m16 = false;                    // t.msa holds bf16 (LF_MSA_BF16 opt-in): halves MSA activation VRAM & HBM traffic
 #if LF_MOL1_MSA_NARROW
   bool allowMsaNarrow = false;
 #endif
@@ -787,6 +796,20 @@ inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, ask
 #if LF_CHAI_GOPM_FIT
 namespace gopm { inline bool has(int Cm, int o, int k); }  // gopmin.cuh below
 #endif
+struct Pair16Scope {
+  bool saved;
+  explicit Pair16Scope(bool next) : saved(PAIR16) { PAIR16 = next; }
+  ~Pair16Scope() { PAIR16 = saved; }
+};
+inline bool msa16Eligible(bool fast, int Cm, bool isSharded) {
+#if LF_MSA_BF16 && !LF_PAIR_FP16
+  const int cc = ccOf();
+  return fast && !isSharded && !hopperKernels() && bf16Kernels() && (cc == 80 || cc == 86) &&
+         Cm >= 8 && (Cm & 7) == 0 && (LF_MSA_BF16 >= 2 || lfmath::allowApprox());
+#else
+  (void)fast; (void)Cm; (void)isSharded; return false;
+#endif
+}
 inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false, int64_t extraFree = 0, bool quiet = false, bool* clampedOut = nullptr
 #if LF_PARK_ESM2 == 2
                         , size_t* deepFloorOut = nullptr, size_t* clampRemOut = nullptr
@@ -815,7 +838,7 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
   in.rawRows = rawRows; in.numMsa = numMsa;
   in.chai = chai; in.native = native; in.pairMixer = M.flag("trunk.dialect.pairMixer");
   in.msaPairedBits = M.meta("batch.msaPairedBits", 0) > 0;
-  in.fast = fast; in.pair16 = pair16;
+  in.fast = fast; in.pair16 = pair16; in.msa16 = msa16Eligible(fast, in.Cm, false);
   in.hasProjBias = in.hasMsaBlocks && (hasW("trunk.msaBlocks.0.outerProductMean.leftProjectionBias") ||
                                        hasW("trunk.msaBlocks.0.outerProductMean.rightProjectionBias"));
   in.ccMajor = ccMajor(); in.cc = ccOf();
@@ -941,14 +964,19 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 // The MSA stack's activations, Smax x n x Cm in f32 (Smax: a native draw's S changes pass to pass): each pass embeds them afresh (embed) and nothing after the trunk reads them, so they
 // come from the pool and go back when the passes are done. Held to the fold's end they were its largest tensor where a model reads its
 // whole alignment: Mol-1 at 2,199 tokens with 15,569 rows, 26.3 GB beside a confidence head that was then refused 2.2 on a 48 GB L40S
-inline void trunkMsa(Trunk& t) { if (!t.msa) t.msa = poolAlloc((size_t)t.Smax * t.n * t.Cm); }
+inline void trunkMsa(Trunk& t) {
+  if (!t.msa) {
+    const size_t elems = (size_t)t.Smax * t.n * t.Cm;
+    t.msa = t.m16 ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(elems)) : poolAlloc(elems);
+  }
+}
 // (freeEither waits for the free: one still queued is "used" when the next decision asks what is free, and that answer is kept)
 inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { freeEither(t.msa); t.msa = nullptr; } }
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
 inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr,
-                       bool skipTrunk = false) {
+                       bool skipTrunk = false, bool wantMsa16 = false) {
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
   t.C = (int)M.meta("trunk.embedder.pairChannels");
@@ -1030,6 +1058,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.divide = M.flag("trunk.dialect.triangleMulDivideByLength");
   size_t pairs = (size_t)t.n * t.n;
   t.p16 = wantPair16 && pair16Eligible(t);
+  t.m16 = !skipTrunk && !(mg::WORLD > 1 && sh::ON) && msa16Eligible(wantMsa16, t.Cm, false);
   const size_t e = t.p16 ? 2 : 4;
   auto pairAlloc = [&] { return t.p16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pairs * t.C)) : dalloc(pairs * t.C); };
   if (mg::WORLD > 1 && sh::ON) {
@@ -1146,7 +1175,7 @@ __global__ void gatherMsaCellsK(const int32_t* pool, const int* draw, int chains
 #define LF_MSA_DEVICE_DRAW 1
 #endif
 inline bool drawPackedOnDevice(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
-  if (!LF_MSA_DEVICE_DRAW || !t.drawn || sharded(t) || !t.msa || t.Cm < 1 || t.S <= 0 || t.S > 65535) return false;
+  if (!LF_MSA_DEVICE_DRAW || !t.drawn || sharded(t) || !t.msa || t.Cm < (t.m16 ? 2 : 1) || t.S <= 0 || t.S > 65535) return false;
   const Entry& e = M.at("batch.msaPacked");
   const size_t n = (size_t)t.n;
   if ((e.kind != 'i' && e.kind != 't') || e.devOffset == Model::DROPPED || e.length < (size_t)t.P * n ||
@@ -1628,7 +1657,15 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
       CK(cudaMemsetAsync(chainHit, 0, (size_t)t.S * chains * sizeof(int), STREAM));
       chaiChainHitK<<<blocks(rows), 256, 0, STREAM>>>(t.msaRows, t.msaMask, Idev("batch.features.asymId"), chainHit, rows, n, chains);
     }
-    chaiMsaEmbedK<<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, t.msaMask, Idev("batch.features.asymId"),
+#if LF_MSA_BF16
+    if (t.m16) {
+      chaiMsaEmbedK<__nv_bfloat16><<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, t.msaMask, Idev("batch.features.asymId"),
+        chainHit, chains, pairedRows, M.has("batch.isLigand") ? Idev("batch.isLigand") : nullptr, W(E + "msaActivations"),
+        W(E + "msaActivationsBias"), fromSingle, t.msa, rows, n, t.Cm,
+        M.has("batch.msaSource") ? Idev("batch.msaSource") : nullptr, perCell ? Idev("batch.msaPaired") : nullptr);
+    } else
+#endif
+    chaiMsaEmbedK<float><<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, t.msaMask, Idev("batch.features.asymId"),
       chainHit, chains, pairedRows, M.has("batch.isLigand") ? Idev("batch.isLigand") : nullptr, W(E + "msaActivations"),
       W(E + "msaActivationsBias"), fromSingle, t.msa, rows, n, t.Cm,
       M.has("batch.msaSource") ? Idev("batch.msaSource") : nullptr, perCell ? Idev("batch.msaPaired") : nullptr);
@@ -1640,7 +1677,18 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   size_t rows = (size_t)t.S * n;
   int msaWidth = (int)(lenW(E + "msaActivations") / t.Cm);
   if (msaWidth != 34 && msaWidth != 35) { fprintf(stderr, "msa feature width %d\n", msaWidth); lfExit(1); }
-  msaEmbedK<<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, W(E + "msaActivations"),
+#if LF_MSA_BF16
+  if (t.m16) {
+    msaEmbedK<__nv_bfloat16><<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, W(E + "msaActivations"),
+                                                       fromTarget, t.msa, rows, n, t.Cm, msaWidth,
+                                                       M.flag("trunk.dialect.msaPairedQueryRow")
+                                                         || (M.flag("trunk.dialect.msaPairedQueryRowAligned") && t.S > 1),
+                                                       hasW(E + "boltz2DnMsa") ? W(E + "boltz2DnMsa") : nullptr,
+                                                       M.has("batch.isDna") ? Idev("batch.isDna") : nullptr, t.queryDrawn,
+                                                       t.msaPairedRows);
+  } else
+#endif
+  msaEmbedK<float><<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, W(E + "msaActivations"),
                                                      fromTarget, t.msa, rows, n, t.Cm, msaWidth,
                                                      M.flag("trunk.dialect.msaPairedQueryRow")
                                                        || (M.flag("trunk.dialect.msaPairedQueryRowAligned") && t.S > 1),
@@ -2775,13 +2823,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       const half* wp = Wh(w);
       if (opmin::on8(Cm, O))
         opmin::run8(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), lnAttOut, lnAttOut ? W(attLnScale) : nullptr,
-                    lnAttOut ? W(attLnOffset) : nullptr, wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows);
+                    lnAttOut ? W(attLnOffset) : nullptr, wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows, t.m16);
       else if (lnAttOut)
         gopm8::runPlainDual(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                             lnAttOut, W(attLnScale), W(attLnOffset), wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows);
       else
         opmin::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), wp, wp + (size_t)Cm * O,
-                   t.msaMask, L, R, rows);
+                   t.msaMask, L, R, rows, t.m16);
     }
   } else if (fusedInWide) {
     if constexpr (std::is_same_v<T, half>) {
@@ -2790,7 +2838,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       const half* wp = Wh(w);
       msa80::runOpmInWide(Cm, t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                           lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
-                          wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows);
+                          wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows, t.m16);
     }
   } else {
     std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
@@ -2801,11 +2849,29 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       const size_t cr = std::min(brows, rows - r0);
       const T* lnc = lnGiven ? lnGiven + r0 * Cm : ln;
       if (!lnGiven) {
-        if (lnAttOut)
-          layerNormDual2<float, T>(t.msa + r0 * Cm, ln, lnAttOut + r0 * Cm, cr, Cm,
-                                   pre + ".layerNormInputScale", pre + ".layerNormInputOffset", attLnScale, attLnOffset);
-        else
+        if (lnAttOut) {
+          bool doneDual = false;
+#if LF_MSA_BF16
+          if constexpr (std::is_same_v<T, half>) {
+            if (t.m16) {
+              layerNormDual2<__nv_bfloat16, half>(reinterpret_cast<const __nv_bfloat16*>(msaRowPtr(t.msa, r0 * Cm, true)), ln, lnAttOut + r0 * Cm, cr, Cm,
+                                                  pre + ".layerNormInputScale", pre + ".layerNormInputOffset", attLnScale, attLnOffset);
+              doneDual = true;
+            }
+          }
+#endif
+          if (!doneDual)
+            layerNormDual2<float, T>(t.msa + r0 * Cm, ln, lnAttOut + r0 * Cm, cr, Cm,
+                                     pre + ".layerNormInputScale", pre + ".layerNormInputOffset", attLnScale, attLnOffset);
+        } else {
+#if LF_MSA_BF16
+          if (t.m16)
+            layerNorm2<__nv_bfloat16, T>(reinterpret_cast<const __nv_bfloat16*>(msaRowPtr(t.msa, r0 * Cm, true)), ln, cr, Cm,
+                                         pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+          else
+#endif
           layerNorm2<float, T>(t.msa + r0 * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+        }
       }
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, O, (int)cr, Cm, &one, Wp, cudaType<T>(), O,
          (long long)Cm * O, lnc, cudaType<T>(), Cm, 0, &zero, lr + r0 * O, cudaType<T>(), O, (long long)rows * O, 2,
@@ -3360,7 +3426,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre, bool fast16) {
     for (const char* w : {".leftProjection", ".rightProjection"})
       if (lenW(pre + w) != (size_t)Cm * O) { fprintf(stderr, "%s%s is not %d x %d\n", pre.c_str(), w, Cm, O); lfExit(1); }
     gopm::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), W(pre + ".leftProjection"),
-              W(pre + ".rightProjection"), t.msaMask, Lh, Rh, rows);
+              W(pre + ".rightProjection"), t.msaMask, Lh, Rh, rows, t.m16);
   } else {
   Lg = scratch<float>("gopm.lg", rows * O); Rg = scratch<float>("gopm.rg", rows * O);
   // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
@@ -3373,6 +3439,12 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre, bool fast16) {
   float* L = scratch<float>("gopm.left", brows * O); float* R = scratch<float>("gopm.right", brows * O);
   for (int s0 = 0; s0 < S; s0 += Sb) {
     const int sc = std::min(Sb, S - s0); const size_t cr = (size_t)sc * n;
+#if LF_MSA_BF16
+    if (t.m16)
+      layerNorm2<__nv_bfloat16, float>(reinterpret_cast<const __nv_bfloat16*>(msaRowPtr(t.msa, (size_t)s0 * n * Cm, true)), ln, cr, Cm,
+                                       pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+    else
+#endif
     layerNorm2<float, float>(t.msa + (size_t)s0 * n * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
     // 🔴 THE PROJECTIONS IN FULL F32, NOT TF32: a weight's rounding is the same in every alignment row, so it adds up
     // coherently over the rows the contraction sums (thousands) and the product's LayerNorm then amplifies it - in TF32
@@ -3998,12 +4070,18 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   T* ln = lnGiven;
   if (!lnGiven && !lnBlocked && !defer) {
     ln = scratch<T>("msaatt.ln", rows * Cm);
+#if LF_MSA_BF16
+    if (t.m16)
+      layerNorm2<__nv_bfloat16, T>(reinterpret_cast<const __nv_bfloat16*>(t.msa), ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+    else
+#endif
     layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
   }
   // (a deep read - more than 1,024 rows, protenix's count or chai-1's whole alignment - always takes its MSA transition in
   // chunks: at 64M-element chunks each GEMM is still ~43,000 rows, so the whole-rows form buys it nothing, and taken on
   // whatever was free it held 62 GB that Mol-1's outer product then lacked - 12er, 947 tokens x 15,989 rows, GH200)
   auto update = [&] {
+    Pair16Scope p16Scope(t.m16);
     transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * n);
   };
   if (!parallelTransition.empty() && !defer) update();
@@ -4097,22 +4175,30 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   for (int s0 = 0; s0 < S; s0 += Sc) {
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = cm8Ln ? nullptr : lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
-    if (lnBlocked && !cm8Ln) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+    if (lnBlocked && !cm8Ln) {
+#if LF_MSA_BF16
+      if (t.m16)
+        layerNorm2<__nv_bfloat16, T>(reinterpret_cast<const __nv_bfloat16*>(msaRowPtr(t.msa, (size_t)s0 * n * Cm, true)), lnBlock, cr, Cm,
+                                     pre + ".actNormScale", pre + ".actNormOffset");
+      else
+#endif
+      layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+    }
     if (fusedAll) {
       if constexpr (std::is_same_v<T, half>) {
         const std::string wo = pre + ".outputProjection";
         if (lenW(wo) != (size_t)Wd * Cm) { fprintf(stderr, "%s has %zu elements, not %d x %d\n", wo.c_str(), lenW(wo), Wd, Cm); lfExit(1); }
         const half* wvg = static_cast<const half*>(Wvg);
-        pwal::run(lnc, wT, wvg, wvg + (size_t)Cm * Wd, Wh(wo), t.msa + (size_t)s0 * n * Cm, sc, n, ldw, d,
-                  chaiMask ? t.msaMask + (size_t)s0 * n : nullptr);     // (chai-1's values zeroed by the alignment's mask)
+        pwal::run(lnc, wT, wvg, wvg + (size_t)Cm * Wd, Wh(wo), msaRowPtr(t.msa, (size_t)s0 * n * Cm, t.m16), sc, n, ldw, d,
+                  chaiMask ? t.msaMask + (size_t)s0 * n : nullptr, t.m16);     // (chai-1's values zeroed by the alignment's mask)
       }
       continue;
     }
     if (cm8) {
       if constexpr (std::is_same_v<T, half>) if (!projected) {
         const half* wv = static_cast<const half*>(Wvg);
-        if (cm8Ln) msa8cm::runVgToHeadsLn192(t.msa + (size_t)s0 * n * Cm, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
-                                             wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        if (cm8Ln) msa8cm::runVgToHeadsLn192(msaRowPtr(t.msa, (size_t)s0 * n * Cm, t.m16), W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                             wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw, t.m16);
         else msa8cm::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw, Cm);
       }
     } else if (fused) {
@@ -4168,24 +4254,30 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
                                    W(tp + ".inputLayerNormOffset"), Wh(tp + ".transition1"), Wh(tp + ".transition2")))
           MSA_OT_DONE = true;
         else
-          msa8cm::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n, Cm);
+          msa8cm::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), msaRowPtr(t.msa, (size_t)s0 * n * Cm, t.m16), sc, n, Cm, t.m16);
       }
       continue;
     }
     if (fused) {
       if constexpr (std::is_same_v<T, half>) {
-        if (d == 8) msa8::runFromHeadsOut<8>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
-        else msa8::runFromHeadsOut<32>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+        if (d == 8) msa8::runFromHeadsOut<8>(oh, gate, Wh(pre + ".outputProjection"), msaRowPtr(t.msa, (size_t)s0 * n * Cm, t.m16), sc, n, t.m16);
+        else msa8::runFromHeadsOut<32>(oh, gate, Wh(pre + ".outputProjection"), msaRowPtr(t.msa, (size_t)s0 * n * Cm, t.m16), sc, n, t.m16);
       }
       continue;
     }
     if (fused128) {
       if constexpr (std::is_same_v<T, half>) {
-        msa80::runFromHeadsOut128(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+        msa80::runFromHeadsOut128(oh, gate, Wh(pre + ".outputProjection"), msaRowPtr(t.msa, (size_t)s0 * n * Cm, t.m16), sc, n, t.m16);
       }
       continue;
     }
     msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
+#if LF_MSA_BF16
+    if (t.m16) {
+      Pair16Scope p16Scope(true);
+      linearIntoPairRows<T>(gated, t.msa, (size_t)s0 * n, cr, Wd, Cm, pre + ".outputProjection", "msaatt.outtmp");
+    } else
+#endif
     linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
   }
   // (on a card short of room its pair-sized buffers go now, before the block's pair track allocates)
@@ -4305,7 +4397,7 @@ void msaBlock(Trunk& t, int k, bool last) {
       const bool biasFused16 = biasFusedShape && (LF_OPM90_BIAS >= 1);
       const bool willOpm8 = opm8On && t.S > OPM_SHALLOW && (noBias || biasFused8) && gopm8::hasPlain8(t.Cm, Oopm, false);
       opm8FuseLast = last && msaLastLnOpt && willOpm8;
-      opm16Fuse = (hopperKernels() || opmin::on8(t.Cm, Oopm)) && opm16FuseOn && !willOpm8 && (noBias || biasFused16) && gopm8::hasPlain(t.Cm, Oopm);
+      opm16Fuse = (hopperKernels() || opmin::on8(t.Cm, Oopm)) && (!t.m16 || opmin::on8(t.Cm, Oopm)) && opm16FuseOn && !willOpm8 && (noBias || biasFused16) && gopm8::hasPlain(t.Cm, Oopm);
       opm8Dual = !last && willOpm8 && gopm8::hasDual8(t.Cm, 128);
       static const int msa8Env = 3;
       const bool willMsa8Ln = !last && t.Cm == 192 && !M.flag("trunk.dialect.chaiMsaFeatures") && ccMajor() >= 8 &&
@@ -4333,10 +4425,28 @@ void msaBlock(Trunk& t, int k, bool last) {
     } else if (!opm8FuseLast && !opm8NoDual && !opm16WideSingle) {
       lnOpm = scratch<T>("opm.ln", rows * t.Cm);
       if (last && msaLastLnOpt) {
+#if LF_MSA_BF16
+        if (t.m16)
+          layerNorm2<__nv_bfloat16, T>(reinterpret_cast<const __nv_bfloat16*>(t.msa), lnOpm, rows, t.Cm,
+                                       B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset");
+        else
+#endif
         layerNorm2<float, T>(t.msa, lnOpm, rows, t.Cm,
                              B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset");
       } else {
         lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
+        bool doneDual = false;
+#if LF_MSA_BF16
+        if constexpr (std::is_same_v<T, half>) {
+          if (t.m16) {
+            layerNormDual2<__nv_bfloat16, half>(reinterpret_cast<const __nv_bfloat16*>(t.msa), lnOpm, lnAtt, rows, t.Cm,
+                                                B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset",
+                                                B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
+            doneDual = true;
+          }
+        }
+#endif
+        if (!doneDual)
         layerNormDual2<float, T>(t.msa, lnOpm, lnAtt, rows, t.Cm,
                                  B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset",
                                  B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
@@ -4366,9 +4476,11 @@ void msaBlock(Trunk& t, int k, bool last) {
     MSA_OT_PRE = ((t.Cm == 64 || (LF_MSA_OUT_GLU90 && t.Cm == 192)) && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
     msaLnFree = msaAttention<T>(t, B + ".msaAttention1", "", lnAtt, projected.lr8 ? &projected : nullptr); stage("msa.attention");
     MSA_OT_PRE.clear();
-    if (!MSA_OT_DONE)
-    transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
-                  t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
+    if (!MSA_OT_DONE) {
+      Pair16Scope p16Scope(t.m16);
+      transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
+                    t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n);
+    } stage("msa.transition");   // (deep: chunks, msaAttention)
     MSA_OT_DONE = false;
   }
   if (updateFirst) {
@@ -4389,6 +4501,12 @@ void msaBlock(Trunk& t, int k, bool last) {
             && roomFor(need, {"opm.ln", "opm.lr8", "opm.Pt"})) {
           const size_t rows = (size_t)t.S * t.n;
           lnUpd = scratch<T>("opm.ln", rows * t.Cm);
+#if LF_MSA_BF16
+          if (t.m16)
+            layerNorm2<__nv_bfloat16, T>(reinterpret_cast<const __nv_bfloat16*>(t.msa), lnUpd, rows, t.Cm,
+                                         opmPre + ".layerNormInputScale", opmPre + ".layerNormInputOffset");
+          else
+#endif
           layerNorm2<float, T>(t.msa, lnUpd, rows, t.Cm,
                                opmPre + ".layerNormInputScale", opmPre + ".layerNormInputOffset");
         }
@@ -6490,7 +6608,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     // the next draw or embed overwrites t.msa. Keep ownership with trunkMsa.
     // Capacity follows the complete allocation, independent of this pass's draw.
     if (t.allowMsaNarrow && tight && Cn == 320 && t.msa && t.Smax > 0 && t.Cm == 192 &&
-        narrowWords <= (size_t)t.Smax * t.n * t.Cm && !capturingNow()) {
+        narrowWords <= (size_t)t.Smax * t.n * t.Cm / (t.m16 ? 2 : 1) && !capturingNow()) {
       narrow = t.msa;
       if (proc().mem) fprintf(stderr, "  Mol-1 narrow pair in MSA: %zu bytes\n", narrowWords * sizeof(float));
     }

@@ -104,9 +104,9 @@ template __global__ void lnNormHeadsK<64, 4, float, 6>(float const*, float const
 template __global__ void msa8::vgToHeadsK<32, false>(__half const*, __half const*, __half const*, __half*, __half*, int, int, int, float const*);
 template __global__ void msa8::vgToHeadsK<32, true>(__half const*, __half const*, __half const*, __half*, __half*, int, int, int, float const*);
 template __global__ void msa8::vgToHeadsK<8, false>(__half const*, __half const*, __half const*, __half*, __half*, int, int, int, float const*);
-template __global__ void msa8cm::vgToHeadsK<192, false>(__half const*, float const*, float const*, float const*, __half const*, __half const*, __half*, __half*, int, int, int);
-template __global__ void msa8cm::vgToHeadsK<192, true>(__half const*, float const*, float const*, float const*, __half const*, __half const*, __half*, __half*, int, int, int);
-template __global__ void msa8cm::vgToHeadsK<64, false>(__half const*, float const*, float const*, float const*, __half const*, __half const*, __half*, __half*, int, int, int);
+template __global__ void msa8cm::vgToHeadsK<192, false, float>(__half const*, float const*, float const*, float const*, __half const*, __half const*, __half*, __half*, int, int, int);
+template __global__ void msa8cm::vgToHeadsK<192, true, float>(__half const*, float const*, float const*, float const*, __half const*, __half const*, __half*, __half*, int, int, int);
+template __global__ void msa8cm::vgToHeadsK<64, false, float>(__half const*, float const*, float const*, float const*, __half const*, __half const*, __half*, __half*, int, int, int);
 template __global__ void pairfuse80_i8::goutTrans80I8K<0>(__half const*, unsigned char const*, float const*, float*, float const*, float const*, unsigned char const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pairfuse80_i8::goutTrans80I8M128K<0>(__half const*, unsigned char const*, float const*, float*, float const*, float const*, unsigned char const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pairfuse80_i8::packWoutI8K<false>(__half const*, unsigned char*);

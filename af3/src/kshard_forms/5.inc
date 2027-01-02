@@ -51,8 +51,8 @@ template __global__ void gi8::rowsI8K<__nv_bfloat16, 448, 4>(float const*, float
 template __global__ void gi8::rowsI8K<__nv_bfloat16, 512, 4>(float const*, float const*, float const*, unsigned char const*, __half*, float*, int, int, int, unsigned int, unsigned int, unsigned int, unsigned int, int);
 template __global__ void gopm8::inK<32, false>(float const*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
 template __global__ void gopm8::inK<64, true>(float const*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
-template __global__ void gopm::inK<32, false>(float const*, float const*, float const*, void const*, void const*, float const*, __half*, __half*, unsigned long);
-template __global__ void gopm::inK<64, true>(float const*, float const*, float const*, void const*, void const*, float const*, __half*, __half*, unsigned long);
+template __global__ void gopm::inK<32, false, float>(float const*, float const*, float const*, void const*, void const*, float const*, __half*, __half*, unsigned long);
+template __global__ void gopm::inK<64, true, float>(float const*, float const*, float const*, void const*, void const*, float const*, __half*, __half*, unsigned long);
 template __global__ void grid16_80::gridBias16Tail80K<256, __nv_bfloat16, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, int, int, int, int, bool, unsigned int, unsigned int);
 template __global__ void grid16_80::gridBias16Tail80K<256, __nv_bfloat16, true>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, int, int, int, int, bool, unsigned int, unsigned int);
 template __global__ void grid16_80::gridBias16Tail80K<320, __nv_bfloat16, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, int, int, int, int, bool, unsigned int, unsigned int);
@@ -131,6 +131,7 @@ template __global__ void opmOut90::opmOut90K<448, false>(const __grid_constant__
 template __global__ void opmOut90::opmOut90K<448, true>(const __grid_constant__ opmOut90::Params);
 template __global__ void opmOut90::opmOut90K<512, false>(const __grid_constant__ opmOut90::Params);
 template __global__ void opmOut90::opmOut90K<512, true>(const __grid_constant__ opmOut90::Params);
+template __global__ void opmin::inK<float>(float const*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
 template __global__ void pairfuse80::goutTrans80K<0>(__half const*, __half const*, float const*, float*, float const*, float const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pairfuse80::goutTrans80K<16>(__half const*, __half const*, float const*, float*, float const*, float const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pwal::packK<32>(__half const*, __half const*, __half const*, uint2*, uint2*, uint2*);

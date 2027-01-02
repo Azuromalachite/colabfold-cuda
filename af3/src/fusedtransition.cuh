@@ -1375,11 +1375,16 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
 }
 inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
   // (64 channels - the MSA's transition: a Hopper card's resident-weight wgmma kernel, trans90.cuh; else the one-tile form)
-  if (C == 64 && !PAIR16 && ccMajor() >= 8) {
-    if (tr90::run64(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
-                    Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
-    return fusedTransitionRaw<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
-                                     Wh(pre + ".transition1"), Wh(pre + ".transition2"));
+  if (C == 64 && ccMajor() >= 8) {
+    if (!PAIR16 && tr90::run64(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                               Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
+#if defined(LF_MSA_BF16) && LF_MSA_BF16
+    if (!PAIR16 || bf16Kernels())
+#else
+    if (!PAIR16)
+#endif
+      return fusedTransitionRaw<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                                       Wh(pre + ".transition1"), Wh(pre + ".transition2"));
   }
   if (C != 128 || I % FT_NC) return false;
   // a B200: the AF3 form on tcgen05 (pair_tc5.cuh)

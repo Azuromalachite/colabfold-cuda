@@ -384,6 +384,33 @@ int main() {
     assert(!computeDeepMsaPlan(lowNumMsa).applies && computeDeepMsaPlan(lowNumMsa).fits);
   }
 
+  // 11. BF16 t.msa (in.msa16): halves t.msa bytes (rows * n * Cm * 2 savings) while keeping int/mask/del unchanged.
+  {
+    DeepMsaInputs m = makeFixture(35846ULL, 20.0e9);
+    m.n = 1234; m.C = 448; m.Cm = 192; m.outerCh = 32;
+    m.rawRows = 16384; m.numMsa = 1024; m.pairMixer = true;
+    m.ccMajor = 8; m.cc = 80;
+    m.freeBytes = 16.0e9; m.shortPairRoom = 14.0e9;
+    m.msa16 = false;
+    const auto r32 = computeDeepMsaPlan(m);
+    assert(!r32.fits);
+    m.msa16 = true;
+    const auto r16 = computeDeepMsaPlan(m);
+    const double savedMol1 = 16384.0 * 1234 * 192 * 2.0;  // 7,763,566,592 B (~7.76 GB)
+    assert(near(r32.mandatoryBytes - r16.mandatoryBytes, savedMol1));
+    assert(r16.fits);
+
+    DeepMsaInputs c;
+    c.n = 600; c.C = 128; c.Cm = 64; c.outerCh = 32;
+    c.rawRows = 16384; c.numMsa = 1024; c.chai = true;
+    c.hasMsaBlocks = true; c.fast = true; c.pair16 = true;
+    c.ccMajor = 8; c.cc = 80; c.freeBytes = 15.0e9; c.shortPairRoom = 13.0e9;
+    const auto c32 = computeDeepMsaPlan(c);
+    c.msa16 = true;
+    const auto c16 = computeDeepMsaPlan(c);
+    assert(near(c32.mandatoryBytes - c16.mandatoryBytes, 16384.0 * 600 * 64 * 2.0));
+  }
+
   std::cout << "test_deep_msa_plan PASS (LF_OPM8_SM89=" << LF_OPM8_SM89
             << ", LF_MSA80=" << LF_MSA80
             << ", draw_drift_checks=" << checked << ")\n";

@@ -154,6 +154,7 @@ layerNormDualK(const TI* __restrict__ in, TO* __restrict__ out0, TO* __restrict_
                const float* __restrict__ scale1, const float* __restrict__ offset1)
 #if LF_OWN(0)
 {
+  if constexpr (std::is_same_v<TI, __nv_bfloat16> && LF_NEVER_INT8) LF_TRAP      // (msa16Eligible(): bf16Kernels() && (cc == 80 || cc == 86))
   size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -207,6 +208,13 @@ void layerNormDual2(const TI* in, TO* out0, TO* out1, size_t rows, int C,
   else if (C == 384) layerNormDualK<TI, TO, 384><<<nb, 256, 0, STREAM>>>(in, out0, out1, rows, 384, s0, o0, s1, o1);
   else layerNormDualK<TI, TO, 0><<<nb, 256, 0, STREAM>>>(in, out0, out1, rows, C, s0, o0, s1, o1);
 }
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT && LF_OWN(0) && LF_KSHARD_HALF1 && LF_MSA_BF16
+template __global__ void layerNormDualK<__nv_bfloat16, __half, 0>(const __nv_bfloat16*, __half*, __half*, size_t, int, const float*, const float*, const float*, const float*);
+template __global__ void layerNormDualK<__nv_bfloat16, __half, 64>(const __nv_bfloat16*, __half*, __half*, size_t, int, const float*, const float*, const float*, const float*);
+template __global__ void layerNormDualK<__nv_bfloat16, __half, 128>(const __nv_bfloat16*, __half*, __half*, size_t, int, const float*, const float*, const float*, const float*);
+template __global__ void layerNormDualK<__nv_bfloat16, __half, 192>(const __nv_bfloat16*, __half*, __half*, size_t, int, const float*, const float*, const float*, const float*);
+template __global__ void layerNormDualK<__nv_bfloat16, __half, 384>(const __nv_bfloat16*, __half*, __half*, size_t, int, const float*, const float*, const float*, const float*);
+#endif
 // gated = swish(a) * b (* u with `up`: boltz2's conditioned transition up-gate), a row of wide
 // being [a | b] or [a | b | u], each I wide
 // (E8: the 1,536-wide f16 form's e4m3 output - a template parameter: as a runtime test of `e8` it is paid by every launch)
