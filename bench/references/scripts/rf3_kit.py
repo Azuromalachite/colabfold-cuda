@@ -10,6 +10,7 @@ def peak_watch(stop, out):
         v = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.strip()
         out.append(int(v.split()[0])); time.sleep(0.2)
 import shlex
+E2E = os.environ.get("E2E") == "1"  # e2e_all.sh: one fold per fresh process
 KENV = dict(os.environ); KENV["ROSETTAFOLD3_OPT"] = MODE if MODE != "stock" else ""; KENV["ROSETTAFOLD3_OPT_CKPT"] = f"{H}/uplift/rf3w/rf3_foundry_01_24_latest_remapped.ckpt"
 if MODE == "stock":
     PY = f"{H}/uplift/rf3kit-venv/bin/python"
@@ -25,7 +26,7 @@ for name in only:
     seq, a3m = cases[name]
     comp = {"seq": seq, "chain_id": "A"}
     if a3m: comp["msa_path"] = a3m
-    jp = pathlib.Path(f"rf3/{name}_r4.json").absolute(); jp.write_text(json.dumps([{"name": f"{name}_{i}", "components": [comp]} for i in range(2)]))
+    jp = pathlib.Path(f"rf3/{name}_r4.json").absolute(); jp.write_text(json.dumps([{"name": f"{name}_{i}", "components": [comp]} for i in range(1 if E2E else 2)]))
     out = pathlib.Path(f"rf3/outkit{MODE}-{name}").absolute(); shutil.rmtree(out, ignore_errors=True)
     stop = threading.Event(); mem = []; th = threading.Thread(target=peak_watch, args=(stop, mem)); th.start()
     t0 = time.time()
@@ -36,7 +37,9 @@ for name in only:
     open(f"rf3/{name}_kit_{MODE}.log","w").write(p.stdout + p.stderr)
     t = time.time() - t0; stop.set(); th.join()
     ms = [float(x) for x in re.findall(r"H2H validation_step (\d+) ms", p.stdout + p.stderr)]
-    if p.returncode or len(ms) < 2: print(name, "FAILED", (p.stdout + p.stderr)[-2000:]); continue
+    if p.returncode or len(ms) < (1 if E2E else 2): print(name, "FAILED", (p.stdout + p.stderr)[-2000:]); continue
+    if E2E: print("e2e rf3 kit", MODE, name, {"process_s": round(t, 1)}, flush=True); continue
     res[name] = {"process_s": round(t, 1), "first_ms": round(ms[0]), "warm_ms": round(ms[1]), "gpu_peak_mib": max(mem)}
     print("rf3 kit", MODE, name, res[name], flush=True)
-json.dump(res, open(f"rf3_kit_{MODE}.json", "w"), indent=1)
+# Only the two-prediction run owns the warm record, including an empty failed run.
+if not E2E: json.dump(res, open(f"rf3_kit_{MODE}.json", "w"), indent=1)
