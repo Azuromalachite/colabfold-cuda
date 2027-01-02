@@ -536,6 +536,11 @@ fi
 SB4="$TMP/sb4"
 unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
 make_sandbox "$SB4"
+REPO_DIR_B="$(cd "$(dirname "$BUILD_SH")" && pwd)"
+if [ -f "$REPO_DIR_B/dev/fastcc/dep_cache.py" ]; then
+  mkdir -p "$SB4/dev/fastcc"
+  cp "$REPO_DIR_B/dev/fastcc/dep_cache.py" "$SB4/dev/fastcc/dep_cache.py"
+fi
 mkdir -p "$SB4/af3/src" "$SB4/ef2/src" "$SB4/cpp/af3/src" "$SB4/cpp/bioemu2/src" "$SB4/plm"
 printf '// shared\n'                                 > "$SB4/af3/src/shared.cuh"
 printf '// only one\n'                               > "$SB4/af3/src/only_one.cuh"
@@ -646,7 +651,11 @@ for script in ./build.sh build.sh "$SB4/build.sh"; do
   : > "$SB4/bin/nvcc.log"
   ( cd "$SB4" && PATH="$SB4/bin:/usr/bin:/bin" bash "$script" --archs=80 --incremental af3 >/dev/null )
   want4 "same script invoked as $script" 0 0 0
-  [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 3 ] || { echo "FAIL: skipped dependency checks" >&2; exit 1; }
+  if [ -f "$SB4/dev/fastcc/dep_cache.py" ] && command -v python3 >/dev/null 2>&1; then
+    [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 0 ] || { echo "FAIL: unchanged depcache ran -M" >&2; exit 1; }
+  else
+    [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 3 ] || { echo "FAIL: skipped dependency checks" >&2; exit 1; }
+  fi
 done
 printf '\n# edited\n' >> "$SB4/build.sh"
 run4 --incremental
@@ -680,8 +689,10 @@ run4 --incremental                      || { echo "FAIL: rebuild after a failed 
 want4 "retry after one unit failed" 0 0 1
 
 # and the default is unchanged: clean object builds, objects removed once they are linked
+rm -f "$SB4/cf-af3.tu_two.o.depcache"
 STUB_PROBE_FAIL=tu_two.cu run4 --incremental
 want4 "failed dependency probe" 0 0 1
+rm -f "$SB4/cf-af3.tu_two.o.depcache"
 STUB_PROBE_FAIL=tu_two.cu STUB_NO_MD=tu_two.cu run4 --incremental
 want4 "compiler omitted its dependency file" 0 0 1
 [ ! -e "$SB4/cf-af3.tu_two.o.stamp" ] || { echo "FAIL: stamp without dependencies" >&2; exit 1; }
@@ -691,7 +702,7 @@ want4 "retry after missing dependency file" 0 0 1
 # Switch modes with a ready executable and all stamps still present.
 run4                                    || { echo "FAIL: default build failed" >&2; exit 1; }
 want4 "default build" 1 1 1
-for f in "$SB4"/cf-af3*.o.stamp; do
+for f in "$SB4"/cf-af3*.o.stamp "$SB4"/cf-af3*.o.depcache; do
   [ ! -e "$f" ] || { echo "FAIL: default build left $f" >&2; exit 1; }
 done
 [ -f "$SB4/cf-af3.o" ] && { echo "FAIL: the default build kept its objects" >&2; exit 1; }
@@ -994,7 +1005,15 @@ for save in during between; do
     if [ "$save" = during ]; then [ ! -e "$SB4/cf-af3.o.stamp" ]; fi
     if [ "$start" = cold ]; then [ ! -e "$SB4/cf-af3" ]; else grep -qx before "$SB4/cf-af3"; fi
     if [ "$start/$save" = warm/between ]; then want4 "earlier hit" 0 1 0; fi
-    [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 3 ]
+    if [ -f "$SB4/dev/fastcc/dep_cache.py" ] && command -v python3 >/dev/null 2>&1; then
+      case "$start/$save" in
+        cold/*) [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 3 ] ;;
+        warm/between) [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 1 ] ;;
+        warm/during) [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 2 ] ;;
+      esac
+    else
+      [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 3 ]
+    fi
     run4 --incremental
     grep -qx after_ "$SB4/cf-af3.o"
     grep -qx after_ "$SB4/cf-af3"
@@ -1259,6 +1278,101 @@ EOF
     echo "FAIL (Test 18): build succeeded despite mid-check dependency race" >&2; exit 1
   fi
   [ "$(cat "$SB6/cf-af3.o.stamp")" = "$old_stamp" ] || { echo "FAIL (Test 18): published refreshed stamp after race" >&2; exit 1; }
+fi
+
+# 19. --incremental safe dependency-list cache (dev/fastcc/dep_cache.py):
+#     reuses recorded dependency lists without invoking nvcc -M on unchanged or touched-but-equal
+#     files, while noticing a shadowing header in a quoted-include folder and a deleted header.
+if [ -n "$GXX_REAL" ] && [ -f "$REPO_DIR/dev/fastcc/dep_cache.py" ] && command -v python3 >/dev/null 2>&1; then
+  SB7="$TMP/sb7"
+  unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS CPATH
+  make_sandbox "$SB7"
+  mkdir -p "$SB7/dev/fastcc" "$SB7/af3/src" "$SB7/ef2/src" "$SB7/cpp/af3/src" "$SB7/cpp/bioemu2/src" "$SB7/plm" "$SB7/fallback_inc"
+  cp "$REPO_DIR/dev/fastcc/dep_cache.py" "$SB7/dev/fastcc/dep_cache.py"
+  printf '#define SHADOW_VAL 1\n' > "$SB7/fallback_inc/shadow.h"
+  printf '#define DEL_VAL 10\n' > "$SB7/af3/src/removable.h"
+  printf '#include "shadow.h"\n#include "removable.h"\nint af3_v() { return SHADOW_VAL + DEL_VAL; }\n' > "$SB7/af3/src/af3.cu"
+  printf '#include "shadow.h"\nint tu_v() { return SHADOW_VAL; }\n' > "$SB7/af3/src/tu_two.cu"
+  touch "$SB7/af3/src/a.h" \
+        "$SB7/ef2/src"/trioutin16{.h,_tu.cu} \
+        "$SB7/ef2/src/a.inc" "$SB7/ef2/src/triin90.cuh" "$SB7/ef2/src/pair90.cuh" "$SB7/ef2/src/atomffn90.cuh" \
+        "$SB7/cpp/a.h" "$SB7/cpp/af3/src/a.cuh" "$SB7/cpp/bioemu2/src/a.h" "$SB7/plm/a.cuh"
+  cp "$SB1/bin/g++" "$SB7/bin/g++"
+  cat > "$SB7/bin/nvcc" <<EOF
+#!/usr/bin/env bash
+set -eu
+GXX="$GXX_REAL"
+FALLBACK="$SB7/fallback_inc"
+if [ "\${1:-}" = "--version" ]; then echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0; fi
+echo "NVCC_ARGS: \$*" >> "\$(dirname "\$0")/nvcc.log"
+out="" src="" mf="" mt="" dep="" link=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift ;;
+    -c) src="\$2"; shift ;;
+    -M) dep=1; src="\$2"; shift ;;
+    -MF) mf="\$2"; shift ;;
+    -MT) mt="\$2"; shift ;;
+    *cf-af3.o) link="\$1" ;;
+  esac
+  shift
+done
+if [ -n "\$link" ]; then printf '#!/bin/sh\n' > "\$out"; chmod +x "\$out"; exit 0; fi
+if [ -n "\$mf" ]; then
+  "\$GXX" -std=c++17 -I"\$FALLBACK" -MM -x c++ -MT "\${mt:-\$out}" "\$src" > "\$mf"
+fi
+if [ -z "\$dep" ]; then
+  "\$GXX" -std=c++17 -I"\$FALLBACK" -E -x c++ "\$src" > "\$out"
+fi
+EOF
+  chmod +x "$SB7/bin/nvcc"
+  run7() { : > "$SB7/bin/nvcc.log"; PATH="$SB7/bin:/usr/bin:/bin" bash "$SB7/build.sh" --archs=80 --incremental "$@" af3 >/dev/null 2>&1; }
+  ncomp7() { grep -oE -- "-c [^ ]*$1 " "$SB7/bin/nvcc.log" | wc -l | tr -d ' '; }
+  ndep7()  { grep -c ' -M ' "$SB7/bin/nvcc.log" || true; }
+  want7() {
+    local got="$(ncomp7 af3.cu)/$(ncomp7 tu_two.cu)/$(ndep7)"
+    [ "$got" = "$2/$3/$4" ] || { echo "FAIL (Test 19): $1: af3/tu_two/-M = $got, wanted $2/$3/$4" >&2; exit 1; }
+  }
+
+  # 19a. Cold incremental build populates depcache.
+  run7 || { echo "FAIL (Test 19): cold build failed" >&2; exit 1; }
+  want7 "cold build" 1 1 2
+  grep -q 'return 1 + 10;' "$SB7/cf-af3.o" || { echo "FAIL (Test 19): unexpected initial output" >&2; exit 1; }
+
+  # 19b. Unchanged rebuild skips both -M and -c.
+  run7 || exit 1
+  want7 "unchanged no-op" 0 0 0
+
+  # 19c. Touched-but-equal header (mtime bumped, identical bytes) skips both -M and -c.
+  touch -d "+5 seconds" "$SB7/af3/src/removable.h"
+  run7 || exit 1
+  want7 "touched-but-equal mtime bump" 0 0 0
+  printf '#define DEL_VAL 10\n' > "$SB7/af3/src/removable.h"
+  run7 || exit 1
+  want7 "rewritten identical bytes" 0 0 0
+
+  # 19d. New header in quoted-include folder shadows fallback_inc/shadow.h -> must run -M and recompile!
+  printf '#define SHADOW_VAL 2\n' > "$SB7/af3/src/shadow.h"
+  run7 || exit 1
+  want7 "new shadowing header in quoted-include folder" 1 1 2
+  grep -q 'return 2 + 10;' "$SB7/cf-af3.o" || { echo "FAIL (Test 19): missed shadowed header value" >&2; exit 1; }
+  run7 || exit 1
+  want7 "unchanged after shadow" 0 0 0
+
+  # 19e. Deleting the shadowing header reveals fallback_inc/shadow.h -> must run -M and recompile!
+  rm "$SB7/af3/src/shadow.h"
+  run7 || exit 1
+  want7 "deleted shadowing header" 1 1 2
+  grep -q 'return 1 + 10;' "$SB7/cf-af3.o" || { echo "FAIL (Test 19): missed fallback after deleting shadow" >&2; exit 1; }
+  run7 || exit 1
+  want7 "unchanged after delete fallback" 0 0 0
+
+  # 19f. Deleting a required header (no fallback) must run -M and fail the build instead of reusing stale .o!
+  rm "$SB7/af3/src/removable.h"
+  if run7; then
+    echo "FAIL (Test 19): reused stale object after deleting required header" >&2; exit 1
+  fi
+  [ "$(ndep7)" -ge 1 ] || { echo "FAIL (Test 19): did not fall back to -M on deleted header" >&2; exit 1; }
 fi
 
 echo "PASS test_build_sh"
