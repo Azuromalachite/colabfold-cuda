@@ -465,3 +465,56 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## When a documented result does not reproduce, diff the code before the environment
+
+A recorded measurement names the tip it was taken at. Check how far the code has moved since,
+before suspecting anything about your machine:
+
+```
+git log <the note's parent>..origin/faster -- <the file the claim is about>
+```
+
+One command. Skipping it cost a night on `dev/ddeproj89.md`, whose bit-identity claim did not
+reproduce at 913 tokens. The environment was varied first, and each step refuted a confident
+hypothesis:
+
+```
+cuBLAS 12.9 -> 12.8.4.1 (the note's exact version)     still differs
+nvcc 12.9   -> 12.8.93  (the note's exact version)     still differs
+```
+
+Only then: the note was measured at a parent **3,719 commits** behind, and `ddeproj89_tu.cu` had
+been rewritten in between. The bisect took two builds and landed on one commit that had
+deliberately traded bit-identity for a numerically better variance, saying so in its own comment.
+The note was right when written; one sentence had simply outlived its code.
+
+The ordering matters because environment hypotheses are seductive -- they explain a difference
+without anyone being wrong, and there is always another version to try. Code drift is both more
+likely and cheaper to check.
+
+### Swapping a library under a binary: RPATH beats LD_LIBRARY_PATH
+
+```
+readelf -d <binary> | grep -iE 'rpath|runpath'
+```
+
+An `RPATH` (unlike a `RUNPATH`) is searched **before** `LD_LIBRARY_PATH`, so setting that
+variable changes nothing and the run looks like a clean test of the other version. `LD_PRELOAD`
+takes precedence over both:
+
+```sh
+LD_PRELOAD="$alt/libcublas.so.12 $alt/libcublasLt.so.12" ./binary ...
+LD_DEBUG=libs ./binary --help 2>&1 | grep -oE '<alt-dir>/lib[^ ]*'    # prove it loaded
+```
+
+Check the second command's output before trusting the first. A swap that did not happen returns
+the same answer as a swap that made no difference, and only one of those is a result.
+
+### An installable version is not the same as an unavailable one
+
+Two experiments were deferred here as "someone else's to run" -- a 12.8 library and then a 12.8
+toolkit. Both were one `micromamba create` away on conda-forge, at the exact versions needed.
+Check what a package index actually has before deciding a comparison is out of reach; the answer
+changes who has to do the work, and asking others for a run that you could make yourself is a
+poor trade for everyone.
