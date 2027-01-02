@@ -8805,14 +8805,6 @@ LF_OFOLD_FLASH80_INLINE void launch16Masked(const AttnP16& p) {
   };
 #endif
   if (p.D == 32) {
-#if LF_OFOLD_FLASH80_RR4 && !LF_OFOLD_FLASH80_HACC
-    if (canLaunchV2RR4<HAS_MASK>(p)) {
-      const unsigned nq = (unsigned)((p.Lq + 127) / 128);
-      const unsigned numRP = (unsigned)((p.B + 3) / 4);
-      ofoldFlash80V2RR4K<HAS_MASK><<<dim3(nq * numRP, (unsigned)p.H, 1u), 512, 98304, STREAM>>>(p);
-      return;
-    }
-#endif
 #if LF_OFOLD_FLASH80_W6
     if (useW6FlashNow()) {
       auto makeGridRR2 = [&]() -> dim3 {
@@ -8930,8 +8922,8 @@ LF_OFOLD_FLASH80_INLINE void launch16Masked(const AttnP16& p) {
 #if LF_OFOLD_FLASH80_SPARSE
     if (tryLaunchSparse32<HAS_MASK>(p)) return;
 #endif
-    const size_t n4 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
 #if LF_OFOLD_FLASH80_HACC
+    const size_t n4 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
     const size_t n8 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
     if (n8 >= 320) {
       ofoldFlash80HaccK<32, 4, 2, 64, 3, HAS_MASK, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
@@ -8941,6 +8933,15 @@ LF_OFOLD_FLASH80_INLINE void launch16Masked(const AttnP16& p) {
       ofoldFlash80HaccK<32, 2, 1, 64, 2, HAS_MASK, 6><<<makeGrid(32), 64, 0, STREAM>>>(p);
     }
 #else
+#if LF_OFOLD_FLASH80_RR4
+    if (canLaunchV2RR4<HAS_MASK>(p)) {
+      const unsigned nq = (unsigned)((p.Lq + 127) / 128);
+      const unsigned numRP = (unsigned)((p.B + 3) / 4);
+      ofoldFlash80V2RR4K<HAS_MASK><<<dim3(nq * numRP, (unsigned)p.H, 1u), 512, 98304, STREAM>>>(p);
+      return;
+    }
+#endif
+    const size_t n4 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
     if (n4 >= 320) {
       ofoldFlash80V2K<32, 4, 64, 3, HAS_MASK, true, 4><<<makeGrid(64), 128, 0, STREAM>>>(p);
     } else {
