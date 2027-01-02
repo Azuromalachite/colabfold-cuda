@@ -305,9 +305,27 @@ inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int
 #ifndef LF_TRI_PAD16_SM89
 #define LF_TRI_PAD16_SM89 1
 #endif
-inline bool triPlane16(int n, bool allowSm89 = false) {
+// Two independent A30 experiments. Only AF3 asks for the extra padding.
+// The 400-wide plan can also affect unpadded AF2 and ESMFold2 calls.
+#ifndef LF_TRI_PAD16_SM80
+#define LF_TRI_PAD16_SM80 0
+#endif
+#ifndef LF_TRI_WIN400_SM80
+#define LF_TRI_WIN400_SM80 0
+#endif
+#if LF_TRI_PAD16_SM80 < 0 || LF_TRI_PAD16_SM80 > 1
+#error "LF_TRI_PAD16_SM80 must be 0 or 1"
+#endif
+#if LF_TRI_WIN400_SM80 < 0 || LF_TRI_WIN400_SM80 > 1
+#error "LF_TRI_WIN400_SM80 must be 0 or 1"
+#endif
+inline bool triWindow128(int np) {
+  return (np >= 200 && np <= 352) || (LF_TRI_WIN400_SM80 && np == 400 && ccOf() == 80);
+}
+inline bool triPlane16(int n, bool af3Plane = false) {
   if (n >= 640 || (LF_TC_BIG12_TILES && n >= 200 && ccOf() == 120 && gemm16Sms() >= 150)) return true;
-  if (!allowSm89 || !LF_TRI_PAD16_SM89 || n <= (LF_TRI_PAD16_SM89 == 2 ? 256 : 400) || ccOf() != 89) return false;
+  if (af3Plane && LF_TRI_PAD16_SM80 && n >= 385 && ccOf() == 80) return true;
+  if (!af3Plane || !LF_TRI_PAD16_SM89 || n <= (LF_TRI_PAD16_SM89 == 2 ? 256 : 400) || ccOf() != 89) return false;
   const int sms = gemm16Sms();
   return LF_TRI_PAD16_SM89 == 2 || sms == 128 || sms == 142;
 }
@@ -419,7 +437,7 @@ inline bool alignedFor(const uint32_t al[4], const void* A, const void* B, const
   return on(A, al[0]) && on(B, al[1]) && on(Cm, al[2]) && on(Cm, al[3]);
 }
 // BF16 with more than 128 planes. Keep the original plan if the operands fail alignment.
-// The 200..352 restriction belongs only to the successful flat 128x128 plan.
+// The triWindow128 restriction belongs only to the successful flat 128x128 plan.
 // Equal bytes were observed on one H100 with cuBLASLt 13.0.2. Recheck other versions.
 // A tuned 16-bit square plan (tune16Pick): kind 0, the plan as it was; 1, `algo`, run only where the operands meet `al`; 2, cuBLAS's own
 // pick. The original plan is kept beside it for every other call.
@@ -1267,7 +1285,7 @@ LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBat
     CaptureRelaxed scope;
     Live80Plan pl{};
     pl.lt = lt80[dev];
-    const bool win80 = np >= 200 && np <= 352;
+    const bool win80 = triWindow128(np);
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     cublasOperation_t ta = outgoing ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t tb = outgoing ? CUBLAS_OP_N : CUBLAS_OP_T;
@@ -1592,7 +1610,7 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
     else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
     return;
   }
-  const bool window = np >= 200 && np <= 352;
+  const bool window = triWindow128(np);
   if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
     struct Plan {
       cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, lp; cublasLtMatmulAlgo_t algo; bool ok;
@@ -1649,7 +1667,7 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
     if (it->second.ok) {          // (a cuBLAS without that candidate keeps its own pick, below)
       Plan& pl = it->second;
 #if LF_TRI16_TUNE
-      // Outside the 200-352 window, a 16-bit plane of more than 128 channels: this plan (the original first valid offer among 32) is the
+      // Outside the 128x128 window, a 16-bit plane of more than 128 channels: this plan (the original first valid offer among 32) is the
       // incumbent the candidates are timed against, and it stays the plan of every call the tuned one cannot take.
       const void* lhs = outgoing ? b : a;
       const void* rhs = outgoing ? a : b;
