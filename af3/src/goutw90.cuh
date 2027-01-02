@@ -51,9 +51,9 @@
 #ifndef LF_GOUTW_MINPRS
 #define LF_GOUTW_MINPRS 360000   // (rows of the output product from which this kernel is asked for: 600 tokens)
 #endif
-// #2333. Bit 0 is Protenix-2, bit 1 is Mol-1. Each model needs its own score.
+// #2333. Bit 0 is Protenix-2 (FoldBench round R31), bit 1 is Mol-1 (R32, open). Each model needs its own score.
 #ifndef LF_GOUTW_SHORT
-#define LF_GOUTW_SHORT 0
+#define LF_GOUTW_SHORT 1
 #endif
 #if LF_GOUTW_SHORT < 0 || LF_GOUTW_SHORT > 3
 #error "LF_GOUTW_SHORT takes a mask in 0..3"

@@ -1199,8 +1199,8 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_GOUTW90 && LF_GOUTW_SHORT && !LF_SKIP_GRID90 && defined(LF_AF3_MAIN_TU)
     goutw90::shortWidth = 0;
-    if (launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
-        proc().approx == 2 && !sparseAllowed() && ccOf() == 90 && fp8Asked90()) {
+    if (launchWorld == 1 && fast && fp8Asked90() &&      // (--fp8, or no flag: 8 bits is Hopper's default)
+        proc().approx == 2 && !sparseAllowed() && ccOf() == 90) {
       if ((LF_GOUTW_SHORT & 1) && m == "protenix2") goutw90::shortWidth = 256;
       if ((LF_GOUTW_SHORT & 2) && m == "mol1") goutw90::shortWidth = 320;
     }
