@@ -4763,7 +4763,10 @@ struct AsyncTap {
   void reserve(int count, size_t bytes) {
     bytes = (bytes + 255) / 256 * 256;         // (an offer rounds each part so)
     if (!copy) CK(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
-    if (!writer.joinable()) writer = std::thread([this] { loop(); });      // (asked by itself: a thread refused once is asked for again)
+    if (!writer.joinable()) {
+      int dev = 0; CK(cudaGetDevice(&dev));
+      writer = std::thread([this, dev] { CK(cudaSetDevice(dev)); loop(); });
+    }
     drain();
     slots.reserve(std::max(slots.size(), (size_t)std::max(count, 0)));
     int fit = 0; for (auto& sl : slots) fit += sl.cap >= bytes;

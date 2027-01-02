@@ -3627,7 +3627,9 @@ static int foldMain(int argc, char** argv) {
       if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs, deferContacts)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
-        contactFuture = matrixjson::spawn([ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
+        int dev = 0; CK(cudaGetDevice(&dev));
+        contactFuture = matrixjson::spawn([ev, pin, cPairs, detailContacts, n = t.n, dev]() -> ContactReady {
+          CK(cudaSetDevice(dev));
           CK(cudaEventSynchronize(ev));
           ContactReady cr;
           cr.contact.assign(pin, pin + cPairs);
@@ -4648,7 +4650,8 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(matrixjson::spawn([dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, samples, filesAhead, headGuess, maxContact,
+      int hwDev = 0; if (slot) CK(cudaGetDevice(&hwDev));
+      hostWork.push_back(matrixjson::spawn([dp, slot, hwDev, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, samples, filesAhead, headGuess, maxContact,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scoresLater = structural ? matrixjson::Task<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
@@ -4679,6 +4682,7 @@ static int foldMain(int argc, char** argv) {
             });
           };
           if (slot) {
+            CK(cudaSetDevice(hwDev));
             if (files && filesAhead) confidencesAhead(ahead, dp->path, headGuess, n, contactText.valid() ? &contactText.get() : nullptr);
             confidenceFinishPlddt(*slot, dp->ck);
             if (many) writeFiles();
