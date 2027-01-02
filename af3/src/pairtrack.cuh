@@ -6877,8 +6877,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_O16_BYTES == 2
         if (o16b && fl90::GATE_OUT.att) {
-          static half* o8 = nullptr; static size_t room = 0;
-          if (prs * 128 > room) { room = prs * 128; CK(cudaMalloc(&o8, room)); fprintf(stderr, "o16b: the attention's output stored as bytes, n %d\n", n); }
+          static LF_TLS half* o8 = nullptr; static LF_TLS size_t room = 0; static LF_TLS bool o8Hook = false;
+          if (!o8Hook) { FORGET_HOOKS.push_back([] { if (o8) { CK(lfFree(o8)); o8 = nullptr; room = 0; } }); o8Hook = true; }
+          if (prs * 128 > room) {
+            if (o8) { CaptureRelaxed scope; CK(lfFree(o8)); o8 = nullptr; room = 0; }
+            CK(keptMalloc(&o8, prs * 128)); room = prs * 128;
+            fprintf(stderr, "o16b: the attention's output stored as bytes, n %d\n", n);
+          }
           fl90::o16bPackK<<<8192, 256, 0, STREAM>>>(gathered, reinterpret_cast<uint8_t*>(o8), prs * 8); CK(cudaGetLastError());
           gathered = o8; fl90::GATE_OUT.gatherE8 = true;
         }
