@@ -7305,6 +7305,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #ifndef LF_GRID_PACK
 #define LF_GRID_PACK 1
 #endif
+#ifndef LF_GRID_PACK_CHUNKS
+#define LF_GRID_PACK_CHUNKS 0   // Hopper --fp8 --approx chunked grid passes pack their own keys and values (V8T=2 attention). 1: 320 channels, 2: also 448. Mol-1 2,000 tokens: -11.4% (1), -12.9% (2), peak unchanged; bytes change
+#endif
   if constexpr (std::is_same_v<T, half>) {
     const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && MASK_ALL_ONES &&
                           (lfmath::allowApprox() || (LF_GRID_PACK && LF_G256_4X4 && fl90::vsmoothWideOn() &&
@@ -8253,8 +8256,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT.vScale = vs;
         // Only a whole pass can store packed keys and values in the remaining QKVG space.
         uint8_t* kvPack = nullptr;
-        if (LF_GRID_PACK && !g256 && g256K8 && vs != 1.f && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && D == 32 && r0 == 0 && rows == (size_t)n) {
-          const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)n + 3) / 4) * (((size_t)n + 63) / 64) * heads * 16384;
+        // (LF_GRID_PACK_CHUNKS: a row chunk packs its own keys and values, sized to its rows, in its own QKVG space.
+        // Only the attention reads them; the bridge, moments and tout fusions stay whole-pass only through ginPacked.)
+        const bool packWhole = r0 == 0 && rows == (size_t)n;
+        const bool packChunk = !packWhole && ginw90::packChunkTakes(C, rows * (size_t)n) && Wd == C && heads * 32 == C && (r0 & 3) == 0 &&
+                               !GRID_JOIN.want && !capturingNow() && !mg::splitting(pair);
+        if (LF_GRID_PACK && !g256 && g256K8 && vs != 1.f && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && D == 32 && (packWhole || packChunk)) {
+          const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)rows + 3) / 4) * (((size_t)n + 63) / 64) * heads * 16384;
           if (qg + kv <= (prs + 128) * 4 * Wd * sizeof(T)) kvPack = reinterpret_cast<uint8_t*>(qkvgOut) + qg;
         }
         if (g256 && g256K8 && gated8 && D == 64 && r0 == 0 && rows == (size_t)n && fl90::d64v8Takes(n, heads)) {
@@ -8262,7 +8270,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           if (qg + kv <= (prs + 128) * 4 * Wd * sizeof(T)) kvPack = reinterpret_cast<uint8_t*>(qkvgOut) + qg;
         }
         fl90::GATE_OUT.kvPack = kvPack;
-        ginPacked = kvPack && !g256 && (C <= 384 || n >= 700);      // (ginw90ManyK's packing form reads this pass, and will read the column pass)
+        fl90::GATE_OUT.packRows = kvPack && !packWhole;
+        ginPacked = kvPack && packWhole && !g256 && (C <= 384 || n >= 700);      // (ginw90ManyK's packing form reads this pass, and will read the column pass)
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
         const half* wqQk16 = nullptr;

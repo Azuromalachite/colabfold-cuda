@@ -3775,9 +3775,9 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         if (GATE_OUT.kvPack) {
           if (at || r != rows ||
 #if defined(LF_AF2_ROWPACK) && LF_AF2_ROWPACK
-              (r != (size_t)n && !(GATE_OUT.msaRows && heads == 8)) ||
+              (r != (size_t)n && !(GATE_OUT.msaRows && heads == 8) && !GATE_OUT.packRows) ||
 #else
-              r != (size_t)n ||
+              (r != (size_t)n && !GATE_OUT.packRows) ||
 #endif
               !(p.approx || vsmoothWideOn())) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
           p.vCorr = vCorr;
