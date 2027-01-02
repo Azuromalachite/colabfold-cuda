@@ -1,0 +1,46 @@
+// tri_gram_est.bean - Formal CuBeans Specification for
+// Single-Kernel Zero-Scratch Coalesced Row-Major Gram-Trace Channel Energy Estimator
+// for AF3 Triangle Multiplication (outgoing P = A B^T and incoming P = B^T A).
+//
+// Mathematical identities (1 kernel, 0 HBM intermediate scratch buffer, 100% coalesced row reads):
+//   OUT: e[c] = sum_{p,q in 0..M-1} (A[c, r_p, :] . B[c, r_q, :])^2
+//   IN : e[c] = sum_{p,q in 0..M-1} (A[c, r_p, :] . A[c, r_q, :]) * (B[c, r_p, :] . B[c, r_q, :])
+//             = ||B_sub^T A_sub||_F^2  via tr((B^T A)^T (B^T A)) = tr((A A^T)(B B^T))
+//
+// Row selection uses deterministic integer golden-ratio Weyl rows r_p = ((p+1)*2654435761 * N) >> 32
+// (a deterministic ranking heuristic; 0 duplicates for all N in [256, 6144], reduces fixed-grid
+// period-32 aliasing — fixes N=256 across all 32 shifts for M=16/32, though specific lengths such
+// as np=2304/3728 can still split 8/8 mod 32). Biased Gram-trace sum is PSD (>= 0).
+// Scratch: no intermediate projection buffer (1,280 B at C=128).
+//
+// Emit / verify CUDA header: af3/src/tri_jlm0.cuh with:
+//   --define=LF_TRI_MX_I4=1 --define=LF_TRI_MX_I4_CLIP_MILLI=1000 --define=LF_TRI_MX_I4_RHO_MILLI=0
+//   --define=LF_TRI_MX_I4_M0=0 --define=LF_TRI_MX_I4_G64=0
+//   --define=LF_TRI_JLM0=1 --define=LF_TRI_JLM0_GRAM=16 --define=LF_TRI_JLM0_EPS_MILLI=20
+
+bean tri_gram_out(
+  A: bf16[C, M, K],   // M unique golden-ratio Weyl rows of A[c, :, :]
+  B: bf16[C, M, K],
+) -> (
+  e: f32[C],
+) {
+  let Af = cast<f32>(A);
+  let Bf = cast<f32>(B);
+  let P  = matmul(Af, transpose(Bf, 1, 2));      // [C, M, M]
+  let e  = reduce_sum(P * P, axes=[1, 2]);       // [C], PSD >= 0
+  return (e);
+}
+
+bean tri_gram_in(
+  A: bf16[C, M, K],   // M unique golden-ratio Weyl rows of A[c, :, :]
+  B: bf16[C, M, K],
+) -> (
+  e: f32[C],
+) {
+  let Af = cast<f32>(A);
+  let Bf = cast<f32>(B);
+  let GA = matmul(Af, transpose(Af, 1, 2));      // [C, M, M]
+  let GB = matmul(Bf, transpose(Bf, 1, 2));      // [C, M, M]
+  let e  = reduce_sum(GA * GB, axes=[1, 2]);     // [C], PSD >= 0
+  return (e);
+}

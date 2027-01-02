@@ -1472,6 +1472,9 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
 #if LF_TRICONTRACT_H16_SM86
              , const float* __restrict__ oscSc = nullptr
 #endif
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+             , unsigned* __restrict__ ovf = nullptr
+#endif
              )
 #if LF_OWN(1)
 {
@@ -1761,8 +1764,17 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
       const int chGlob = it * 16 + ch0;
       if (chGlob < abLim * 8 && row0 + r8 < cs) {
         const size_t at = (size_t)chGlob * cs + row0 + r8;
-        *reinterpret_cast<uint4*>(aIn + at) = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
-        *reinterpret_cast<uint4*>(bIn + at) = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+        const uint4 va = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
+        const uint4 vb = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+        *reinterpret_cast<uint4*>(aIn + at) = va;
+        *reinterpret_cast<uint4*>(bIn + at) = vb;
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+        if (ovf) {
+          auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
+          if (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w) ||
+              badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w)) atomicExch(ovf, 1u);
+        }
+#endif
       }
     } else {
       const int tPair = it - abPairs;
@@ -2985,6 +2997,9 @@ struct FuseTinState {
   const half* WgateIn = nullptr;
   const half* WgIn = nullptr;
 #endif
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  bool abChecked = false;
+#endif
 };
 struct FuseGinState {
   bool want = false, done = false;
@@ -3223,6 +3238,21 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
     return true;
   }
 #endif
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  bool tinAbChecked = false;
+  if (pairfuse80_i8::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
+                                   FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn,
+                                   aIn, bIn, n, np, cs, FUSE_TIN.abLim, Kout, &tinAbChecked)) {
+    FUSE_TIN.done = true;
+    FUSE_TIN.abChecked = tinAbChecked;
+    FUSE_TIN.a = aIn;
+    FUSE_TIN.b = bIn;
+    FUSE_TIN.t2 = t2;
+    FUSE_TIN.np = np;
+    FUSE_TIN.cs = cs;
+    return true;
+  }
+#else
   if (pairfuse80_i8::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
                                    FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn,
                                    aIn, bIn, n, np, cs, FUSE_TIN.abLim, Kout)) {
@@ -3234,6 +3264,7 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
     FUSE_TIN.cs = cs;
     return true;
   }
+#endif
 #if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
   if (m128WavesOk((cs + 127) / 128) &&
       pairh16_sm86_host::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
@@ -3255,6 +3286,20 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
     if (m128WavesOk(ctas128)) {
       if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
       const half* woutt = triangleOutTiles(Wout, 128, 32);
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+      unsigned* v2Ovf = tri_jlm0::producerOvfSlot(np, cs, 128);
+#if LF_TRICONTRACT_H16_SM86
+      toutTin80V2K<false><<<(unsigned)ctas128, 256, SMEM_TOUT_TIN_V2, STREAM>>>(
+          prod, cnScale, cnOffset, woutt, t2, pair, FUSE_TIN.mask,
+          FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, aIn, bIn, n, np, cs, FUSE_TIN.abLim, nullptr, v2Ovf);
+#else
+      toutTin80V2K<<<(unsigned)ctas128, 256, SMEM_TOUT_TIN_V2, STREAM>>>(
+          prod, cnScale, cnOffset, woutt, t2, pair, FUSE_TIN.mask,
+          FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, aIn, bIn, n, np, cs, FUSE_TIN.abLim, v2Ovf);
+#endif
+      FUSE_TIN.done = true;
+      FUSE_TIN.abChecked = (v2Ovf != nullptr);
+#else
 #if LF_TRICONTRACT_H16_SM86
       toutTin80V2K<false><<<(unsigned)ctas128, 256, SMEM_TOUT_TIN_V2, STREAM>>>(
           prod, cnScale, cnOffset, woutt, t2, pair, FUSE_TIN.mask,
@@ -3265,6 +3310,7 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
           FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, aIn, bIn, n, np, cs, FUSE_TIN.abLim);
 #endif
       FUSE_TIN.done = true;
+#endif
       FUSE_TIN.a = aIn;
       FUSE_TIN.b = bIn;
       FUSE_TIN.t2 = t2;
