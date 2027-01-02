@@ -16,8 +16,14 @@
 #ifndef LF_TRI_JLM0_EPS_MILLI
 #define LF_TRI_JLM0_EPS_MILLI 50
 #endif
+#ifndef LF_TRI_JLM0_GRAM
+#define LF_TRI_JLM0_GRAM 0
+#endif
 #if LF_TRI_JLM0 != 0 && LF_TRI_JLM0 != 1
 #error "LF_TRI_JLM0 must be 0 or 1"
+#endif
+#if LF_TRI_JLM0_GRAM != 0 && LF_TRI_JLM0_GRAM != 16 && LF_TRI_JLM0_GRAM != 32
+#error "LF_TRI_JLM0_GRAM must be 0, 16, or 32"
 #endif
 
 #if LF_TRI_JLM0 && (defined(LF_AF3_MAIN_TU) || defined(LF_TRI_JLM0_STANDALONE))
@@ -49,11 +55,162 @@ __device__ __forceinline__ float radSign(int k, int r) {
 inline size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
 
 inline size_t scratchBytes(int np, int C) {
+#if LF_TRI_JLM0_GRAM > 0
+  (void)np;
+  return align256((size_t)C * sizeof(float)) +
+         align256((size_t)C * sizeof(unsigned)) +
+         256u;  // dDead[C] padded to 256 B (no uOut scratch buffer)
+#else
   return align256((size_t)C * 8u * (size_t)np * sizeof(float)) +
          align256((size_t)C * sizeof(float)) +
          align256((size_t)C * sizeof(unsigned)) +
          256u; // dDead[C] padded to 256 B
+#endif
 }
+
+#if LF_TRI_JLM0_GRAM > 0
+// Opt-in deterministic ranking heuristic (NOT an unbiased random estimator):
+// single-kernel, zero-scratch, coalesced uint4 row-major Gram-trace energy estimate.
+//   OUT: e[c] = sum_{p,q} (A[c, r_p, :] . B[c, r_q, :])^2                      (PSD >= 0)
+//   IN : e[c] = sum_{p,q} (A[c, r_p, :] . A[c, r_q, :])*(B[c, r_p, :] . B[c, r_q, :]) (PSD >= 0)
+// Uses golden-ratio Weyl rows (0 duplicates for all N in [256, 6144], eliminates period-32 aliasing).
+// Full non-finite coverage of skipped channels relies on the upstream producer's stored-bf16 ovf check
+// (gated via abChecked in tricontract.cuh); sampled-row check below is defense-in-depth.
+__device__ __forceinline__ int gramWeylRow(int p, int N) {
+  const uint32_t h = (uint32_t)(p + 1) * 2654435761u;
+  return (int)(((uint64_t)h * (uint64_t)(uint32_t)N) >> 32);
+}
+
+__device__ __forceinline__ bool gramBf16Bad(uint32_t pair) {
+  return ((pair & 0x7f80u) == 0x7f80u) || (((pair >> 16) & 0x7f80u) == 0x7f80u);
+}
+
+template <int M, bool OUT>
+__global__ void __launch_bounds__(256)
+gramEstK(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B,
+         float* __restrict__ eOut, unsigned* __restrict__ nfOut, int np)
+#if LF_OWN(0)
+{
+  const int c = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const size_t cs = (size_t)np * (size_t)np;
+  const __nv_bfloat16* ac = A + (size_t)c * cs;
+  const __nv_bfloat16* bc = B + (size_t)c * cs;
+  constexpr int KTILE = 256;
+  __shared__ uint32_t smA[M][KTILE / 2];
+  __shared__ uint32_t smB[M][KTILE / 2];
+  __shared__ float smG[M][M];
+  __shared__ float smG2[OUT ? 1 : M][OUT ? 1 : M];
+  __shared__ int smNF;
+  if (tid == 0) smNF = 0;
+  for (int idx = tid; idx < M * M; idx += 256) {
+    smG[idx / M][idx % M] = 0.f;
+    if constexpr (!OUT) smG2[idx / M][idx % M] = 0.f;
+  }
+  __syncthreads();
+  int nf = 0;
+  for (int k0 = 0; k0 < np; k0 += KTILE) {
+    const int kLen = (k0 + KTILE <= np) ? KTILE : (np - k0);
+    const int kVec = kLen >> 3;
+    for (int idx = tid; idx < M * (KTILE / 8); idx += 256) {
+      const int p = idx / (KTILE / 8);
+      const int v = idx % (KTILE / 8);
+      const int row = gramWeylRow(p, np);
+      const int col = k0 + (v << 3);
+      uint4 ua = make_uint4(0u, 0u, 0u, 0u), ub = make_uint4(0u, 0u, 0u, 0u);
+      if (v < kVec) {
+        const __nv_bfloat16* pa = ac + (size_t)row * (size_t)np + col;
+        const __nv_bfloat16* pb = bc + (size_t)row * (size_t)np + col;
+        if ((((uintptr_t)pa | (uintptr_t)pb) & 15u) == 0u) {
+          ua = *reinterpret_cast<const uint4*>(pa);
+          ub = *reinterpret_cast<const uint4*>(pb);
+        } else {
+          __nv_bfloat16* ta = reinterpret_cast<__nv_bfloat16*>(&ua);
+          __nv_bfloat16* tb = reinterpret_cast<__nv_bfloat16*>(&ub);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) { ta[j] = pa[j]; tb[j] = pb[j]; }
+        }
+      } else if (col < np) {
+        __nv_bfloat16* ta = reinterpret_cast<__nv_bfloat16*>(&ua);
+        __nv_bfloat16* tb = reinterpret_cast<__nv_bfloat16*>(&ub);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if (col + j < np) {
+            ta[j] = ac[(size_t)row * (size_t)np + col + j];
+            tb[j] = bc[(size_t)row * (size_t)np + col + j];
+          }
+        }
+      }
+      if (gramBf16Bad(ua.x) || gramBf16Bad(ua.y) || gramBf16Bad(ua.z) || gramBf16Bad(ua.w) ||
+          gramBf16Bad(ub.x) || gramBf16Bad(ub.y) || gramBf16Bad(ub.z) || gramBf16Bad(ub.w)) nf = 1;
+      smA[p][v * 4 + 0] = ua.x; smA[p][v * 4 + 1] = ua.y; smA[p][v * 4 + 2] = ua.z; smA[p][v * 4 + 3] = ua.w;
+      smB[p][v * 4 + 0] = ub.x; smB[p][v * 4 + 1] = ub.y; smB[p][v * 4 + 2] = ub.z; smB[p][v * 4 + 3] = ub.w;
+    }
+    __syncthreads();
+    const int kPairs = (kLen + 1) >> 1;
+    for (int idx = tid; idx < M * M; idx += 256) {
+      const int p = idx / M, q = idx % M;
+      if constexpr (OUT) {
+        float s = 0.f;
+        for (int kp = 0; kp < kPairs; ++kp) {
+          const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&smA[p][kp]));
+          const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&smB[q][kp]));
+          s = fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, s));
+        }
+        smG[p][q] += s;
+      } else {
+        if (p <= q) {
+          float sa = 0.f, sb = 0.f;
+          for (int kp = 0; kp < kPairs; ++kp) {
+            const float2 fa0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&smA[p][kp]));
+            const float2 fa1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&smA[q][kp]));
+            const float2 fb0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&smB[p][kp]));
+            const float2 fb1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&smB[q][kp]));
+            sa = fmaf(fa0.x, fa1.x, fmaf(fa0.y, fa1.y, sa));
+            sb = fmaf(fb0.x, fb1.x, fmaf(fb0.y, fb1.y, sb));
+          }
+          smG[p][q] += sa;
+          smG2[p][q] += sb;
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if (nf) atomicExch(&smNF, 1);
+  __syncthreads();
+  double e = 0.0;
+  for (int idx = tid; idx < M * M; idx += 256) {
+    const int p = idx / M, q = idx % M;
+    if constexpr (OUT) {
+      const float v = smG[p][q];
+      e += (double)v * (double)v;
+    } else {
+      if (p <= q) {
+        const float w = (p == q) ? 1.f : 2.f;
+        e += (double)w * (double)smG[p][q] * (double)smG2[p][q];
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) e += __shfl_xor_sync(~0u, e, o);
+  __shared__ double smE[8];
+  if (lane == 0) smE[warp] = e;
+  __syncthreads();
+  if (tid == 0) {
+    double t = 0.0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) t += smE[w];
+    const bool bad = (smNF != 0) || !isfinite(t) || t < 0.0;
+    eOut[c] = bad ? -1.f : (float)t;
+    nfOut[c] = bad ? 1u : 0u;
+  }
+}
+#else
+;
+#endif
+#endif  // LF_TRI_JLM0_GRAM > 0
 
 // Step 1 (outgoing): u[c, r, j] = sum_{ks} B[c, ks*8, j] * radSign(ks, r)
 // 100% coalesced along j for A @ B^T.
@@ -283,6 +440,19 @@ inline uint8_t* run(cudaStream_t stream, bool outgoing, int np, int C,
                     const __nv_bfloat16* a, const __nv_bfloat16* b,
                     unsigned char* ws) {
   if (C <= 0 || C > 128 || np <= 0) return nullptr;
+#if LF_TRI_JLM0_GRAM > 0
+  size_t off = 0;
+  float* dE     = reinterpret_cast<float*>(ws + off);    off += align256((size_t)C * sizeof(float));
+  unsigned* dNF = reinterpret_cast<unsigned*>(ws + off); off += align256((size_t)C * sizeof(unsigned));
+  uint8_t* dDead = reinterpret_cast<uint8_t*>(ws + off);
+  const __nv_bfloat16* srcA = outgoing ? a : b;
+  const __nv_bfloat16* srcB = outgoing ? b : a;
+  const float eps = (float)LF_TRI_JLM0_EPS_MILLI * 0.001f;
+  if (outgoing) gramEstK<LF_TRI_JLM0_GRAM, true><<<(unsigned)C, 256, 0, stream>>>(srcA, srcB, dE, dNF, np);
+  else          gramEstK<LF_TRI_JLM0_GRAM, false><<<(unsigned)C, 256, 0, stream>>>(srcA, srcB, dE, dNF, np);
+  jlM0MarkCumK<<<1, 128, 0, stream>>>(dE, dNF, dDead, C, eps * eps);
+  return dDead;
+#else
   const int ms = (np + STRIDE - 1) / STRIDE;
   size_t off = 0;
   float* dU     = reinterpret_cast<float*>(ws + off);    off += align256((size_t)C * 8u * (size_t)np * sizeof(float));
@@ -302,6 +472,7 @@ inline uint8_t* run(cudaStream_t stream, bool outgoing, int np, int C,
   }
   jlM0MarkCumK<<<1, 128, 0, stream>>>(dE, dNF, dDead, C, eps * eps);
   return dDead;
+#endif
 }
 
 }  // namespace tri_jlm0

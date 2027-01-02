@@ -1324,7 +1324,11 @@ LF_ONCE_H bool live80Usable(int np, bool outgoing, int C, int planBatch, size_t 
 LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
                             const void* b, void* p, bool planAll = false,
                             cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF,
-                            int planBatch = 0)
+                            int planBatch = 0
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+                            , bool abChecked = false
+#endif
+                            )
 #if LF_BODY_H
 {
   // The approximate dispatchers below are bf16-typed; off the bf16 arm they are skipped rather than
@@ -1396,7 +1400,13 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
 #if LF_TRI_JLM0
             unsigned char* jlWs = ws;
             ws += jlBytes;
+#if LF_TRI_JLM0_GRAM > 0
+            // Only skip channels when the current (a16, b16) producer checked BOTH stored bf16
+            // writes against ovf; unknown coverage leaves dDead=nullptr so quant checks every channel.
+            const uint8_t* dDead = abChecked ? tri_jlm0::run(STREAM, outgoing, np, C, a16, b16, jlWs) : nullptr;
+#else
             const uint8_t* dDead = tri_jlm0::run(STREAM, outgoing, np, C, a16, b16, jlWs);
+#endif
             CK(cudaGetLastError());
 #endif
 #if LF_TRI_MX_I4_RHO_MILLI > 0

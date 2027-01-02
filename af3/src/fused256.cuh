@@ -1617,8 +1617,27 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
           size_t at = (size_t)(j * CH + ch) * cs + row;
           // (8 rows: 16 bytes of a 16-bit operand, 8 of an FP8 one)
           using V8 = std::conditional_t<sizeof(TA) == 1, uint2, uint4>;
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+          if constexpr (std::is_same_v<TA, __nv_bfloat16>) {
+            auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
+            if (a) {
+              const uint4 va = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
+              *reinterpret_cast<uint4*>(a + at) = va;
+              if (pvOvf && (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w))) atomicExch(pvOvf, 1u);
+            }
+            if (b) {
+              const uint4 vb = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+              *reinterpret_cast<uint4*>(b + at) = vb;
+              if (pvOvf && (badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w))) atomicExch(pvOvf, 1u);
+            }
+          } else {
+            if (a) *reinterpret_cast<V8*>(a + at) = *reinterpret_cast<const V8*>(Ta + ch * LDT + r8);
+            if (b) *reinterpret_cast<V8*>(b + at) = *reinterpret_cast<const V8*>(Tb + ch * LDT + r8);
+          }
+#else
           if (a) *reinterpret_cast<V8*>(a + at) = *reinterpret_cast<const V8*>(Ta + ch * LDT + r8);
           if (b) *reinterpret_cast<V8*>(b + at) = *reinterpret_cast<const V8*>(Tb + ch * LDT + r8);
+#endif
         }
       }
     }

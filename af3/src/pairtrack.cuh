@@ -3761,8 +3761,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                  pairfuse80::FUSE_TIN.a == ab && pairfuse80::FUSE_TIN.b == bb &&
                                  pairfuse80::FUSE_TIN.t2 == t2 && pairfuse80::FUSE_TIN.np == np &&
                                  pairfuse80::FUSE_TIN.cs == cs;
+          const bool abCheckedFromTin = skipTin80 && pairfuse80::FUSE_TIN.abChecked;
           if (skipTin80) pairfuse80::FUSE_TIN = {};
           bool i8In = skipTin80;
+          bool abChecked = abCheckedFromTin;
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 448 || ((LF_TOUTW16_384 & 1) && CC == 384)) {
             if (!outgoing && tinw90::FUSE_TOUT16.done && tinw90::FUSE_TOUT16.C == CC &&
@@ -3778,11 +3780,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           }
 #endif
           if constexpr (CC == 128 && LF_TRIIN128_I8) {
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+            if (!i8In && C == 128 && PAIR16 && int8Asked() &&
+                triin128_i8::run(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                 pre, ab, bb, t2, n, np, cs, products, &abChecked)) {
+              i8In = true;
+            }
+#else
             if (!i8In && C == 128 && PAIR16 && int8Asked() &&
                 triin128_i8::run(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, ab, bb, t2, n, np, cs, products)) {
               i8In = true;
             }
+#endif
           }
           if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
           if (!i8In && C == CC && PAIR16 && int8Asked() &&
@@ -3882,8 +3892,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                       pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, fl90::pvOvfDev());
                     return;
                   }
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+                  unsigned* tiOvf = nullptr;
+                  if (CC == 128 && C == 128 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+                    if (!capturingNow()) (void)fl90::pvOvfDev();
+                    tiOvf = fl90::pvOvfSlot();
+                    if (tiOvf) fl90::PV_HACC_USED = true;
+                  }
+                  kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
+                    pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, tiOvf);
+                  if (CC == 128 && C == 128 && tiOvf) abChecked = true;
+#else
                   kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
                     pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, nullptr);
+#endif
                 };
                 if constexpr (CC == 128) {
                   if (C == 128 && proc().noFp8 && !fp8Tensor() && ccOf() == 89 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) trim16::dispatch(launchTriIn);
@@ -3905,9 +3927,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (!trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, products, alpha, ab, bb, pb))
 #endif
 #if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
-            triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb, false, CUDA_R_16BF, CUDA_R_16BF, liveProd80 ? K : 0);
+            triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb, false, CUDA_R_16BF, CUDA_R_16BF, liveProd80 ? K : 0
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+                            , abChecked
+#endif
+            );
 #else
-            triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
+            triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+                            , false, CUDA_R_16BF, CUDA_R_16BF, 0, abChecked
+#endif
+            );
 #endif
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 448 || ((LF_TOUTW16_384 & 1) && CC == 384)) {

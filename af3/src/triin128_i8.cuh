@@ -245,7 +245,11 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
                   const float* __restrict__ sc, const float* __restrict__ of,
                   const uint8_t* __restrict__ packedW,
                   __nv_bfloat16* __restrict__ a, __nv_bfloat16* __restrict__ b,
-                  half* __restrict__ t2, int n, int np, size_t cs, int liveAb64)
+                  half* __restrict__ t2, int n, int np, size_t cs, int liveAb64
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+                  , unsigned* __restrict__ ovf = nullptr
+#endif
+                  )
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -448,8 +452,17 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
         const size_t q = row0 + (size_t)(warp * 32 + mt * 16 + sR8);
         if (q < cs) {
           const size_t at = (size_t)(t * 16 + sChl) * cs + q;
-          *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + sChl * LDT + sR8);
-          *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + sChl * LDT + sR8);
+          const uint4 va = *reinterpret_cast<const uint4*>(Ta + sChl * LDT + sR8);
+          const uint4 vb = *reinterpret_cast<const uint4*>(Tb + sChl * LDT + sR8);
+          *reinterpret_cast<uint4*>(a + at) = va;
+          *reinterpret_cast<uint4*>(b + at) = vb;
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+          if (ovf) {
+            auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
+            if (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w) ||
+                badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w)) atomicExch(ovf, 1u);
+          }
+#endif
         }
         if (mt == 0) __syncwarp();
       }
@@ -660,8 +673,15 @@ inline void warm() {
 
 inline bool run(const float* pair, const float* mask, const float* sc, const float* of,
                 const std::string& pre, __nv_bfloat16* a, __nv_bfloat16* b, half* t2,
-                int n, int np, size_t cs, int K) {
+                int n, int np, size_t cs, int K
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+                , bool* abChecked = nullptr
+#endif
+                ) {
 #if LF_TRIIN128_I8
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  if (abChecked) *abChecked = false;
+#endif
   if (!eligibleAmpereCard() || !int8Asked() || !PAIR16) return false;
   const size_t pp = (size_t)np * (size_t)np;
   if (!pair || !sc || !of || !a || !b || n <= 0 || np <= 0 || (np & 7) != 0 || cs != pp || pp == 0 || pp > (size_t)UINT32_MAX)
@@ -694,8 +714,20 @@ inline bool run(const float* pair, const float* mask, const float* sc, const flo
 #endif
   if (!ensureAttr()) return false;
   const unsigned grid = (unsigned)((pp + 127u) / 128u);
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  unsigned* ovf = nullptr;
+  if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+    if (!capturingNow()) (void)fl90::pvOvfDev();
+    ovf = fl90::pvOvfSlot();
+    if (ovf) fl90::PV_HACC_USED = true;
+  }
+  triIn128Stream80K<PT, HAD><<<grid, 128, SMEM_STREAM, STREAM>>>(
+      reinterpret_cast<const PT*>(pair), mask, sc, of, pw, a, b, t2, n, np, cs, liveAb64, ovf);
+  if (abChecked) *abChecked = (ovf != nullptr);
+#else
   triIn128Stream80K<PT, HAD><<<grid, 128, SMEM_STREAM, STREAM>>>(
       reinterpret_cast<const PT*>(pair), mask, sc, of, pw, a, b, t2, n, np, cs, liveAb64);
+#endif
   return true;
 #else
   (void)pair; (void)mask; (void)sc; (void)of; (void)pre; (void)a; (void)b; (void)t2;

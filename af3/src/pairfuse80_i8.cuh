@@ -1337,7 +1337,11 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ inLnScale, const float* __restrict__ inLnOffset,
              const uint8_t* __restrict__ wInPack,
              __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
-             int n, int np, size_t cs, int abLim)
+             int n, int np, size_t cs, int abLim
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+             , unsigned* __restrict__ ovf = nullptr
+#endif
+             )
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -1619,8 +1623,17 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
       const int chGlob = it * 16 + ch0;
       if (chGlob < abLim * 8 && row0 + r8 < cs) {
         const size_t at = (size_t)chGlob * cs + row0 + r8;
-        *reinterpret_cast<uint4*>(aIn + at) = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
-        *reinterpret_cast<uint4*>(bIn + at) = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+        const uint4 va = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
+        const uint4 vb = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+        *reinterpret_cast<uint4*>(aIn + at) = va;
+        *reinterpret_cast<uint4*>(bIn + at) = vb;
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+        if (ovf) {
+          auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
+          if (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w) ||
+              badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w)) atomicExch(ovf, 1u);
+        }
+#endif
       }
     } else {
       const int tPair = it - abPairs;
@@ -4366,8 +4379,15 @@ inline void warm() {
 inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                           const half* Wout, half* t2, float* pair, const float* mask,
                           const float* inLnScale, const float* inLnOffset, const half* WtIn,
-                          __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int abLim, int Kout) {
+                          __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int abLim, int Kout
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+                          , bool* abChecked = nullptr
+#endif
+                          ) {
 #if LF_PAIRFUSE80_I8_TIN && !LF_REG_STAGES
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  if (abChecked) *abChecked = false;
+#endif
   (void)WtIn;
 #if LF_PAIRFUSE80_I8_RHAD128
   if (!lfmath::allowApprox()) return false;
@@ -4380,9 +4400,22 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
     it = CACHE.tin.find(Wout);
   if (it == CACHE.tin.end()) return false;
   if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  unsigned* ovf = nullptr;
+  if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+    if (!capturingNow()) (void)fl90::pvOvfDev();
+    ovf = fl90::pvOvfSlot();
+    if (ovf) fl90::PV_HACC_USED = true;
+  }
+  toutTin80I8K<<<(unsigned)ctas, 256, SMEM_TOUT_TIN_I8, STREAM>>>(
+      prod, cnScale, cnOffset, it->second.w0, t2, pair, mask, inLnScale, inLnOffset,
+      it->second.w1, aIn, bIn, n, np, cs, abLim, ovf);
+  if (abChecked) *abChecked = (ovf != nullptr);
+#else
   toutTin80I8K<<<(unsigned)ctas, 256, SMEM_TOUT_TIN_I8, STREAM>>>(
       prod, cnScale, cnOffset, it->second.w0, t2, pair, mask, inLnScale, inLnOffset,
       it->second.w1, aIn, bIn, n, np, cs, abLim);
+#endif
   return true;
 #else
   (void)prod; (void)cnScale; (void)cnOffset; (void)Wout; (void)t2; (void)pair; (void)mask;
