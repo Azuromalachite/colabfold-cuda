@@ -2988,7 +2988,10 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #if LF_GINW90_W40K
       if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST) || (LF_W40K_384 && C == 384))) useW40K();
-      if (kvPack && p.packRows != (unsigned)n && !p.w40k) { fprintf(stderr, "ginw90: packed row chunk without the W40K weights\n"); lfExit(1); }
+      // The first chunk launches n rows for bias. Only [pr0, prHi) is stored.
+      if (kvPack && (p.pr0 != 0 || p.prHi != (unsigned)n || p.packRows != (unsigned)n) && !p.w40k) {
+        fprintf(stderr, "ginw90: packed row chunk without the W40K weights\n"); lfExit(1);
+      }
 #if LF_WIDE90_PRUNE_DEAD
       if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST)) && !p.w40k) {
         flushTout();

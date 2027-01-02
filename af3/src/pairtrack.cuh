@@ -7351,7 +7351,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_GRID_PACK 1
 #endif
 #ifndef LF_GRID_PACK_CHUNKS
-#define LF_GRID_PACK_CHUNKS 0   // Hopper --fp8 --approx chunked grid passes pack their own keys and values (V8T=2 attention). 1: 320 channels, 2: also 448. Mol-1 2,000 tokens: -11.4% (1), -12.9% (2), peak unchanged; bytes change
+#define LF_GRID_PACK_CHUNKS 0   // Hopper --fp8 --approx chunked grid passes pack their own keys and values (V8T=2 attention). 1: 320 channels, 2: also 448. Mol-1 2,000 tokens: -11.4% (1), -12.9% (2). Peak up 34 MiB. Output bytes change.
 #endif
   if constexpr (std::is_same_v<T, half>) {
     const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && MASK_ALL_ONES &&
