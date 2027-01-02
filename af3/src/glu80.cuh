@@ -342,9 +342,13 @@ inline void up(const P16* x, size_t rows, int C, int I, const std::string& pre, 
   static LF_TLS bool attr = false;
   constexpr bool HX = std::is_same_v<P16, half>;
   if (!attr) { smemAttrNamed((upK<OT, false, false, HX>), (size_t)SMEM, "glu80::upK"); attr = true; }
-  upK<OT, false, false, HX><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
-    reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(f.w), st, f.cs, f.bs, gated,
-                                                                                                  (long long)rows, C, I);
+  constexpr size_t MAX_ROWS = (size_t)65535 * BM;
+  for (size_t r0 = 0; r0 < rows; r0 += MAX_ROWS) {
+    const size_t r = std::min(MAX_ROWS, rows - r0);
+    upK<OT, false, false, HX><<<dim3((unsigned)(2 * I / BN), (unsigned)((r + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x + r0 * (size_t)C), reinterpret_cast<const __nv_bfloat16*>(f.w),
+      st + r0, f.cs, f.bs, gated + r0 * (size_t)I, (long long)r, C, I);
+  }
 }
 
 // PLAIN's weight: W1 [C][2I] f16 into the kernel's column order [2I][C] (foldK's, with no scale)
@@ -397,8 +401,13 @@ template <class OT, bool BS64 = false>
 inline void upPlainW(const half* xn, size_t rows, int C, int I, const half* w, OT* gated) {
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((upK<OT, true, BS64>), (size_t)SMEM, "glu80::upK plain"); attr = true; }
-  upK<OT, true, BS64><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
-    reinterpret_cast<const __nv_bfloat16*>(xn), reinterpret_cast<const __nv_bfloat16*>(w), nullptr, nullptr, nullptr, gated, (long long)rows, C, I);
+  constexpr size_t MAX_ROWS = (size_t)65535 * BM;
+  for (size_t r0 = 0; r0 < rows; r0 += MAX_ROWS) {
+    const size_t r = std::min(MAX_ROWS, rows - r0);
+    upK<OT, true, BS64><<<dim3((unsigned)(2 * I / BN), (unsigned)((r + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
+      reinterpret_cast<const __nv_bfloat16*>(xn + r0 * (size_t)C), reinterpret_cast<const __nv_bfloat16*>(w),
+      nullptr, nullptr, nullptr, gated + r0 * (size_t)I, (long long)r, C, I);
+  }
 }
 template <class OT>
 inline void upPlain(const half* xn, size_t rows, int C, int I, const std::string& pre, OT* gated) {
@@ -420,8 +429,13 @@ inline void upExact12(const half* xn, size_t rows, int C, int I, const half* w, 
   constexpr int ST = 3; constexpr size_t smem = ST * STAGE_ELEMS * 2;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((upK<half, true, false, false, ST, true>), smem, "glu80::upK exact"); attr = true; }
-  upK<half, true, false, false, ST, true><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, smem, STREAM>>>(
-    reinterpret_cast<const __nv_bfloat16*>(xn), reinterpret_cast<const __nv_bfloat16*>(w), nullptr, nullptr, nullptr, gated, (long long)rows, C, I);
+  constexpr size_t MAX_ROWS = (size_t)65535 * BM;
+  for (size_t r0 = 0; r0 < rows; r0 += MAX_ROWS) {
+    const size_t r = std::min(MAX_ROWS, rows - r0);
+    upK<half, true, false, false, ST, true><<<dim3((unsigned)(2 * I / BN), (unsigned)((r + BM - 1) / BM)), NTHR, smem, STREAM>>>(
+      reinterpret_cast<const __nv_bfloat16*>(xn + r0 * (size_t)C), reinterpret_cast<const __nv_bfloat16*>(w),
+      nullptr, nullptr, nullptr, gated + r0 * (size_t)I, (long long)r, C, I);
+  }
 }
 // out [rows][N] = alpha x [rows][K] wt^T, wt [N][K] (ptc::kMajor's), f16 with f32 sums in K order: cuBLAS's f16 GEMM to the bit, on
 // upK's ring. A block is 4 warps side by side over MR rows x 128 columns (a warp MR x 32), small enough for two blocks an SM - the
