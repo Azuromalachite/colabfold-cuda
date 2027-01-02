@@ -1,0 +1,15 @@
+// CUBEANS2, #2285. Histogram ranking over one projection. Equal bins use index order.
+spec esmc_dac_linear(
+    X: f16[N, I], W: i8[I, O], S: f32[RB, O], g: i32,
+    k_target: i32, eps: f32
+) -> (Y: f32[N, O]) {
+    let e: f32[I] = reduce_sum_sq(X, axis=0)
+    let idx, k_eff = select_top_channels_deterministic(e, k_target=k_target, eps=eps, align=64)
+    if (k_eff == 0 || k_eff >= (I * 3) / 4) {
+        Y = X @ dequant_int8(W, S, g)
+    } else {
+        let Xp: f16[N, k_eff] = gather_cols(X, idx, fill_zero_if_neg1=true)
+        let Wp: f16[k_eff, O] = expand_selected_rows_int8(W, S, g, idx, fill_zero_if_neg1=true)
+        Y = Xp @ Wp
+    }
+}

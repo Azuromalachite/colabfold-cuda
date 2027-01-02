@@ -23,6 +23,7 @@
 #include "esmc_i4r.cuh"           // (opt-in LF_ESMC_I4R / LF_ESMC_I4R_SPLIT / LF_ESMC_I4R_COMPACT, default off)
 #endif
 #include "esmc_asvd.h"
+#include "esmc_dac.h"
 
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
@@ -1476,8 +1477,74 @@ inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t 
 #endif
   runTowerFp8Epilogue(D, Y, sx, sw, rows, out, alpha, beta);
 }
+#if LF_ESMC_DAC
+inline bool tryTowerDac(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out,
+                        float beta, float alpha) {
+  auto& cfg = esmc_dac::config();
+  if (!cfg.enabled() || cfg.layer < 0) return false;
+  const bool fc2 = w.find("/fc2/weights") != std::string::npos;
+  const float frac = fc2 ? cfg.fc2 : w.find("/qkv/weights") != std::string::npos ? cfg.qkv :
+                     w.find("/attn_out/weights") != std::string::npos ? cfg.ao : 0.f;
+  const float eps = fc2 ? cfg.eps : 0.f;
+  // The adaptive experiment covered the whole tower, the fixed one layers 0..44.
+  if ((!frac && !eps) || cfg.layer > (cfg.upto >= 0 ? cfg.upto : eps ? 127 : 44)) return false;
+  auto decline = [&cfg]() { ++cfg.declined; return false; };
+  // Rows of X and the selected rows of W are launched along grid.y.
+  if (TOWER_FP8 == 1 || !FAST || proc().f32 || !rows || rows > 65535 ||
+      in <= 0 || in > 65535 || out <= 0 || (out & 7)) return decline();
+  const int kTarget = eps ? 0 : std::max(64, ((int)std::lround((double)frac * in) + 63) / 64 * 64);
+  if (!eps && kTarget >= in * 3 / 4) return decline();
+  if (eps) {
+    cudaStreamCaptureStatus status{};
+    CK(cudaStreamIsCapturing(STREAM, &status));
+    if (status != cudaStreamCaptureStatusNone) return decline();
+  }
+
+  float* energy = scratch<float>("esmc.dac.energy", in, false);
+  int* idx = scratch<int>("esmc.dac.idx", in + 1, false);
+  if (!energy || !idx) return decline();
+  int* count = idx + in;
+  esmc_dac::dacColEnergyK<<<(in + 31) / 32, 128, 0, STREAM>>>(xh, energy, (int)rows, in);
+  esmc_dac::dacSelectColsK<<<1, 256, 0, STREAM>>>(energy, idx, count, in, kTarget, eps);
+  int k = kTarget;
+  if (eps) {
+    CK(cudaMemcpyAsync(&k, count, sizeof(k), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    if (k <= 0 || k >= in * 3 / 4) return decline();
+  }
+
+  half* xp = scratch<half>("esmc.dac.xp", rows * k, false);
+  if (!xp) return decline();
+  // The previous projection consumed this expansion on STREAM. Reuse it
+  // instead of keeping another weight matrix live for the rest of the job.
+  half* wp = scratch<half>("tower.w16", (size_t)k * out, false);
+  if (!wp) return decline();
+  const std::string key = towerKey(w);
+  if (M.isResident(key)) {
+    ResidentInt8 r = M.residentInt8(key);
+    if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out ||
+        r.elements != (size_t)in * out) return decline();
+    const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+    esmc_dac::dacExpandSelectedRowsInt8K<<<dim3((out + 511) / 512, k), 128, 0, STREAM>>>(
+        r.codes, r.scales32, idx, wp, k, out, g);
+  } else {
+    esmc_dac::dacGatherRowsF16K<<<dim3(((out >> 3) + 127) / 128, k), 128, 0, STREAM>>>(
+        Wh(key), idx, wp, k, out);
+  }
+  esmc_dac::dacGatherColsK<<<dim3((k + 63) / 64, (unsigned)rows), 64, 0, STREAM>>>(xh, idx, xp, (int)rows, in, k);
+  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, k, &alpha, wp, CUDA_R_16F, out, xp, CUDA_R_16F, k,
+                  &beta, Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  ++cfg.calls;
+  cfg.kept += k;
+  cfg.total += in;
+  return true;
+}
+#endif
 inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
                          float alpha = 1.f) {
+#if LF_ESMC_DAC
+  if (tryTowerDac(xh, w, Y, rows, in, out, beta, alpha)) return;
+#endif
 #if LF_ESMC_ASVD
   if (esmc_asvd::tryGemmPre(xh, w, Y, rows, in, out, beta, alpha)) return;
 #endif
@@ -1749,6 +1816,17 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     esmc_i4r::state().curLayer = layer;
     esmc_i4r::state().maxK = std::max(C, e.ffn);
     esmc_i4r::state().maxN = std::max(3 * C, 2 * e.ffn);
+  }
+#endif
+#if LF_ESMC_DAC
+  if (esmc_dac::config().enabled()) {
+#if LF_ESMC_I4R_BUILD
+    if (esmc_i4r::state().enabled) {
+      fprintf(stderr, "--dac-* cannot be combined with I4R\n");
+      lfExit(1);
+    }
+#endif
+    esmc_dac::config().layer = layer;
   }
 #endif
   const bool segmented = (LF_ESMC_CHAIN_FLASH || forceChainFlash) && chainRuns && !chainRuns->empty();
@@ -2054,6 +2132,9 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
                       int lastState = -1, bool singleChain = false, bool matchFold = false,
                       const int* pos = nullptr, const std::vector<EsmcChainBatch>* extRuns = nullptr) {
+#if LF_ESMC_DAC
+  esmc_dac::DispatchReport dacReport;
+#endif
 #if LF_ESMC_ASVD
   esmc_asvd::TowerDispatchReport asvdReport;
 #endif

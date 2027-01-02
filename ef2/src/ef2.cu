@@ -1119,6 +1119,9 @@ static int foldMain(int argc, char** argv) {
   bool savePlm = false, saveEmbeddings = false, embeddingsOnly = false;
   std::string scoreList;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb", loadPairPath;
+#if LF_ESMC_DAC
+  esmc_dac::config() = {};
+#endif
 #if LF_ESMC_ASVD
   std::string asvdPath;
 #endif
@@ -1144,6 +1147,11 @@ static int foldMain(int argc, char** argv) {
       out = argv[i] + 6;
     }
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
+#if LF_ESMC_DAC
+    else if (!strncmp(argv[i], "--dac-", 6)) {
+      if (!esmc_dac::option(argv[i])) { fprintf(stderr, "invalid DAC option %s\n", argv[i]); return 1; }
+    }
+#endif
 #if LF_ESMC_ASVD
     else if (!strncmp(argv[i], "--asvd=", 7)) {
       if (!argv[i][7]) { fprintf(stderr, "--asvd requires a path\n"); return 1; }
@@ -1201,6 +1209,19 @@ static int foldMain(int argc, char** argv) {
   // (a float32 export carries the tower; af3-any-model's checkpoint names it beside: --esmc-weights=)
   if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
   const bool needEsmc = loadPairPath.empty();
+#if LF_ESMC_DAC
+  if (esmc_dac::config().enabled() || esmc_dac::config().upto >= 0) {
+#if LF_ESMC_ASVD
+    const bool dacAsvd = !asvdPath.empty();
+#else
+    const bool dacAsvd = false;
+#endif
+    if (const char* error = esmc_dac::check(needEsmc && FAST && !towerFp8Possible(), dacAsvd, false)) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+  }
+#endif
   if (weights.empty() ? foldBundle.empty() || (needEsmc && esmcBundle.empty()) : !esmcBundle.empty()) {
     fprintf(stderr, "--weights=<dir> and --esmc-weights=<dir> (af3-any-model's files), or --weights=<a float32 export>\n");
     return 1;

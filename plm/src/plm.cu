@@ -258,6 +258,9 @@ static int run(int argc, char** argv) {
   bool statsOn = false;
 #endif
   std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg, saeDir, headFile;
+#if LF_ESMC_DAC
+  esmc_dac::config() = {};
+#endif
 #if LF_ESMC_ASVD
   std::string asvdPath;
 #endif
@@ -312,6 +315,11 @@ static int run(int argc, char** argv) {
     else if (a == "--stats") statsOn = true;
 #endif
     else if (a == "--f32") exact = true;
+#if LF_ESMC_DAC
+    else if (!a.find("--dac-")) {
+      if (!esmc_dac::option(a.c_str())) throw std::runtime_error("invalid DAC option " + a);
+    }
+#endif
 #if LF_ESMC_ASVD
     else if (!a.find("--asvd=")) {
       if (a.size() == 7) throw std::runtime_error(std::string("--asvd requires a path\n") + USAGE);
@@ -323,6 +331,10 @@ static int run(int argc, char** argv) {
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
   const bool esmcModel = small || medium || model == "esmc-6b";
+#if LF_ESMC_DAC
+  if (!esmcModel && (esmc_dac::config().enabled() || esmc_dac::config().upto >= 0))
+    throw std::runtime_error("--dac-* requires ESM-C");
+#endif
   if (normalize && saeDir.empty()) throw std::runtime_error("--sae-normalize requires --sae=DIR");
   if (!saeDir.empty() && (!esmcModel || graph))
     throw std::runtime_error("--sae requires ESM-C without --graph");
@@ -371,6 +383,17 @@ static int run(int argc, char** argv) {
     bundle = lf::fetch::blob(home, esm2Model ? "esm2" : small ? "esmc_300m" : medium ? "esmc_600m" : "esmc");
   }
   FAST = !exact;
+#if LF_ESMC_DAC
+  if (esmc_dac::config().enabled() || esmc_dac::config().upto >= 0) {
+#if LF_ESMC_ASVD
+    const bool dacAsvd = !asvdPath.empty();
+#else
+    const bool dacAsvd = false;
+#endif
+    if (const char* error = esmc_dac::check(FAST && !towerFp8Possible(), dacAsvd, graph))
+      throw std::runtime_error(error);
+  }
+#endif
   if (esm2Model) M.loadBundle(bundle, "e", nullptr, "esm2/blocks/");
   else M.loadBundle(bundle, "c", nullptr, "esmc/blocks/");
 #if LF_ESMC_ASVD

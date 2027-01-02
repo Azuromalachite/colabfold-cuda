@@ -189,3 +189,25 @@ Both commands write `<prefix>_embeddings.npy` with 1536 FP32 values per residue 
 ---
 
 Development notes: [dev/plm.md](../dev/plm.md).
+
+### Selecting ESM-C input channels per projection
+
+For the [#2285 experiment](https://github.com/sokrypton/colabfold-cuda/pull/2285),
+build with `--define=LF_ESMC_DAC=1` (off by default). In `cf-plm` or
+`cf-ef2` use the fast half tower. Pass `--no-fp8` on FP8 cards. For
+example, compare the same build with and without `--dac-fc2=0.20`
+on the same input. This approximation can change results.
+
+* `--dac-fc2=F`, `--dac-qkv=F` and `--dac-ao=F` each request a fraction
+  of input columns, 0 < F < 0.75. The default range is layers 0 through 44.
+* Instead of the fixed fc2 fraction, `--dac-eps=E` (0 < E ≤ 0.1) retains
+  whole bins covering at least 1 − E of the quantized input energy. This
+  mode uses all layers by default and reads the width back to the host
+  each time. It cannot run under `--graph`. E gives no output error bound.
+* `--dac-upto=L` sets the inclusive last layer for every requested
+  projection. Use one compression method at a time. Leave ASVD and I4R off.
+
+The histogram ranks channels over the projection's input rows. Ties at
+a fixed cutoff use column order. The compact width rounds up to 64 and
+the ordinary projection runs at widths of 75% or more. Check the dispatch
+and decline counts for each tower. Replaying a graph adds no host counts.
