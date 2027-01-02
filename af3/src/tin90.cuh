@@ -1249,6 +1249,7 @@ __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __rest
                                  const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (pairtrack.cuh / tin90.cuh: hopperKernels())
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const int P = n >> 6, isGate = (n >> 5) & 1, r32 = n & 31;
   const float w = __half2float((isGate ? Wgate : Wp)[(size_t)k * 256 + (size_t)(32 * P + r32)]);

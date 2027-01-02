@@ -560,6 +560,7 @@ template <bool RHAD = false>
 __global__ void packWoutI8K(const half* __restrict__ Wout, uint8_t* __restrict__ out)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP || LF_NEVER_CC8) LF_TRAP      // (eligible(): (sm80Ok || sm89Ok) && bf16Kernels())
   const int bidx = (int)blockIdx.x;
   const int kPhys = (int)threadIdx.x;
   const int hh = bidx >> 6, in64 = bidx & 63;
@@ -659,6 +660,7 @@ __global__ void packWtInRawI8K(const half* __restrict__ Wp, const half* __restri
                                const half* __restrict__ Wg, uint8_t* __restrict__ out)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (eligible() && ccOf() < 89 -> int8Asked() && bf16Kernels())
   const int bidx = (int)blockIdx.x; // 0..639
   const int kPhys = (int)threadIdx.x;
   const int stg = bidx >> 5, r = bidx & 31;
@@ -775,6 +777,7 @@ __global__ void packWqkvgWbRawI8K(const half* __restrict__ WqProj, const half* _
                                   const half* __restrict__ WbRaw, int heads, uint8_t* __restrict__ out)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (eligible() && ccOf() < 89 -> int8Asked() && bf16Kernels())
   const int bidx = (int)blockIdx.x; // 0..527
   const int kPhys = (int)threadIdx.x;
   const int logK = pf8_klog128(kPhys);

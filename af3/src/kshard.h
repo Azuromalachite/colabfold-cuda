@@ -69,6 +69,21 @@
 #else
 #define LF_NEVER_CC8 0
 #endif
+#if defined(__CUDA_ARCH__) && !defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define LF_NEVER_ONLY_90A 1         // hopperKernels(): sm_90a alone (0 on host pass and sm_90a device pass)
+#else
+#define LF_NEVER_ONLY_90A 0
+#endif
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#define LF_ON_SM100A 1              // sm_100a code runs on compute capability 10.0 alone (ccOf() == 100)
+#else
+#define LF_ON_SM100A 0
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define LF_NEVER_80UP 1             // ptxVersion >= 80 / bf16Kernels() (never runs on sm_70/sm_75)
+#else
+#define LF_NEVER_80UP 0
+#endif
 #ifdef LF_DIFF_OWNER
 #define LF_OWN_DIFF (LF_DIFF_OWNER)
 #elif defined(LF_KSHARD)

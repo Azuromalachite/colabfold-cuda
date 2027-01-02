@@ -415,6 +415,7 @@ template <int C>
 __global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, float eps)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use(): hopperKernels())
   static_assert(C % 64 == 0, "C multiple of 64");
   constexpr int SL = C / 64;
   const int sub = threadIdx.x >> 3, lane8 = threadIdx.x & 7;
@@ -455,6 +456,7 @@ __global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __res
 __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use(): hopperKernels())
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int l = threadIdx.x & 31;
   if (row >= rows) return;
@@ -514,6 +516,7 @@ __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gam
                       __nv_bfloat16* __restrict__ wt, float* __restrict__ colsum, float* __restrict__ bias)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use(): hopperKernels())
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= 2 * I) return;
   const int tile = n / BN, q = n % BN;
@@ -647,6 +650,7 @@ __global__ void floatToBf16StatsK(const float* __restrict__ x, __nv_bfloat16* __
                                   float2* __restrict__ st, long long rows, float eps)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use(): hopperKernels())
   static_assert(C % 64 == 0, "C multiple of 64");
   constexpr int SL = C / 64;
   const long long row = (long long)blockIdx.x * 16 + (threadIdx.x >> 4);
@@ -909,6 +913,8 @@ __global__ void lnPairE4K(const __nv_bfloat16* __restrict__ x, const float* __re
     }
     *reinterpret_cast<uint2*>(op + c0) = make_uint2(w[0], w[1]);
   }
+#elif defined(__CUDA_ARCH__)
+  LF_TRAP
 #endif
 }
 #else
@@ -995,6 +1001,8 @@ __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict_
     }
     *reinterpret_cast<uint2*>(op + c0) = make_uint2(w[0], w[1]);
   }
+#elif defined(__CUDA_ARCH__)
+  LF_TRAP
 #endif
 }
 #else
@@ -1336,6 +1344,7 @@ inline void launchFp8Up(Params8& p, int C, size_t rows, int sms) {   // (C: the 
 __global__ void packW1e4K(const half* __restrict__ W1, uint8_t* __restrict__ out, float s1, int C, int I)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use(): hopperKernels())
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * I * C;
   if (idx >= tot) return;
@@ -1353,6 +1362,7 @@ __global__ void packW1e4K(const half* __restrict__ W1, uint8_t* __restrict__ out
 __global__ void packW2e4K(const half* __restrict__ W2, uint8_t* __restrict__ out, float s2, int I, int C)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use() / pairtrack.cuh fp8Phase90(): hopperKernels())
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)I * C;
   if (idx >= tot) return;
@@ -1944,6 +1954,8 @@ __global__ void lnPairF16K(const __nv_bfloat16* __restrict__ x, const float* __r
     }
     *reinterpret_cast<uint4*>(op + c0) = make_uint4(w[0], w[1], w[2], w[3]);
   }
+#elif defined(__CUDA_ARCH__)
+  LF_TRAP
 #endif
 }
 #else
@@ -1953,6 +1965,7 @@ __global__ void lnPairF16K(const __nv_bfloat16* __restrict__ x, const float* __r
 __global__ void packW1f16K(const half* __restrict__ W1, half* __restrict__ out, int C, int I)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use(): hopperKernels())
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * I * C;
   if (idx >= tot) return;
@@ -1968,6 +1981,7 @@ __global__ void packW1f16K(const half* __restrict__ W1, half* __restrict__ out, 
 __global__ void packW2f16K(const half* __restrict__ W2, half* __restrict__ out, int I, int C)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_ONLY_90A) LF_TRAP      // (glu90::use(): hopperKernels())
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)I * C;
   if (idx >= tot) return;

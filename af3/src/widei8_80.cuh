@@ -132,6 +132,7 @@ template <int C>
 __global__ void packTransW1K(const half* __restrict__ W1, int I, unsigned char* __restrict__ q)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (canRunTransUp(): int8Asked() && ampere80())
   constexpr size_t CHUNK = TransGeo<C>::CHUNK;
   const int col = (int)blockIdx.x, k = (int)threadIdx.x;
   const int h = col / I, ci = col - h * I, j = ci >> 4, n = ci & 15;

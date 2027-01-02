@@ -210,6 +210,7 @@ __global__ void packRF80I8K(const half* __restrict__ Wq, const half* __restrict_
                             const half* __restrict__ Wb, int Wd, int heads, uint8_t* __restrict__ out)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP || LF_NEVER_CC8) LF_TRAP      // (int8Asked() or ccOf() == 89 && fp8Tensor())
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
   const int NQ = 4 * Wd;

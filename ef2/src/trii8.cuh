@@ -238,6 +238,7 @@ template <int C>
 __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q)
 #if LF_OWN(5)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (pairtrack.cuh / ef2: int8Asked(); sm_89 uses packDirectK)
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   __shared__ uint32_t mx_[C];
   const float w = __half2float(wt[((size_t)T * C + k) * NC + nn]);

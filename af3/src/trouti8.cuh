@@ -308,6 +308,7 @@ template <int C>
 __global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q)
 #if LF_OWN(5)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (fused256.cuh / trouti8.cuh: int8Asked())
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   __shared__ uint32_t mx_[C];
   const float w = __half2float(W[(size_t)k * C + col]);

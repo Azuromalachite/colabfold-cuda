@@ -171,6 +171,7 @@ template <int C>
 __global__ void packK(const half* __restrict__ W, int N, const half* __restrict__ Wb, unsigned char* __restrict__ q)
 #if LF_OWN(5)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (pairtrack.cuh: i8In() -> int8Asked())
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x, wTiles = N / NC;
   __shared__ uint32_t mx_[C];
   const float w = T < wTiles ? __half2float(W[(size_t)k * N + col]) : (T == wTiles && Wb) ? __half2float(Wb[(size_t)k * NC + nn]) : 0.f;

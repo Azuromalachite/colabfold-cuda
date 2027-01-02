@@ -81,6 +81,7 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
                                                OT* __restrict__ out, long long rows, int C, int I)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP_BUT_90 || (PLAIN && !RND && LF_NEVER_CC8) || (RND && LF_ON_SM100A)) LF_TRAP      // (use()/usePlain()/useExact12())
   extern __shared__ __align__(16) uint8_t smem[];
   __nv_bfloat16* sm = reinterpret_cast<__nv_bfloat16*>(smem);        // [ST][(BM + BN) rows][LDS]: the pair's rows, then W's
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp & 3, wn = warp >> 2;
@@ -430,6 +431,7 @@ __global__ void __launch_bounds__(128, 2) gemmK(const half* __restrict__ x, cons
                                                 int rows, int K, int N, float alpha)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP_BUT_90 || LF_ON_SM100A) LF_TRAP      // (gemm12(): ccOf() == 120 && bf16Kernels())
   constexpr int SE = (MR + BN) * LDS, PIECES = (MR + BN) * 4, NP = (PIECES + 127) / 128, MI = MR / 16, LDO = 80;
   static_assert(MR % 16 == 0 && 4 * 16 * LDO <= ST * SE * 2, "the output tiles fit in the stages");
   extern __shared__ __align__(16) uint8_t smem[];

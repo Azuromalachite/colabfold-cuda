@@ -35,6 +35,7 @@ template <int D> __global__ void packK(const half* __restrict__ Wv, const half* 
                                        uint2* __restrict__ Pv, uint2* __restrict__ Pg, uint2* __restrict__ Po)
 #if LF_OWN(5)
 {
+  if constexpr ((D == 64 && LF_NEVER_CC8) || (D == 32 && (LF_ON_SM90A || LF_ON_SM100A))) LF_TRAP      // (has(): cc 8 or (cc 12 && D==32), !hopperKernels())
   using G = Geo<D>;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   auto frag = [](const half* W, int ld, int k0, int n) {
@@ -60,6 +61,7 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
     const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw, const float* __restrict__ mask)
 #if LF_OWN(1)
 {
+  if constexpr ((D == 64 && LF_NEVER_CC8) || (D == 32 && (LF_ON_SM90A || LF_ON_SM100A))) LF_TRAP      // (has(): cc 8 or (cc 12 && D==32), !hopperKernels())
   using G = Geo<D>;
   constexpr int LDG = G::LDG, WD = G::WD;
   constexpr size_t STAGE = G::STAGE;

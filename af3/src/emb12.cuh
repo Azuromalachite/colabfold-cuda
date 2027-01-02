@@ -114,6 +114,7 @@ recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __r
          const float* __restrict__ cyclicPeriod = nullptr)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP) LF_TRAP      // (emb12::ready(): a.ptxVersion >= 80)
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW1 + warp * 16 * LDX;
@@ -178,6 +179,7 @@ queryK(const P16* __restrict__ pair, const float* __restrict__ lnS, const float*
        const float* __restrict__ row, const float* __restrict__ col, float* __restrict__ act, int n)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP) LF_TRAP      // (emb12::ready(): a.ptxVersion >= 80)
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW2 + warp * 16 * LDX;
@@ -235,6 +237,7 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
       P16* __restrict__ pair, size_t rows, float repeat, float divisor)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP) LF_TRAP      // (emb12::ready(): a.ptxVersion >= 80)
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW3 + warp * 16 * LDX;

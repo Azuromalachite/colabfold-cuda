@@ -315,6 +315,7 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
 template <int CW, int NC> __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (pairtrack.cuh: int8Asked())
   constexpr int C = CW; constexpr size_t CHUNK = (size_t)2 * NC * CW + (size_t)2 * NC * 4;
   static_assert(CW <= 1024, "a block a column, a thread a k");
   // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
@@ -377,6 +378,7 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
               const unsigned char* __restrict__ Wq, size_t rows, int I)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP || LF_NEVER_CC8) LF_TRAP      // (pairtrack.cuh / ef2: int8Asked() or cc 89 && fp8Tensor())
   // dst: the rows the update is added to - x itself, or another pair's (Chai-1's parallel updates read the block's input)
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* stages = sm;

@@ -314,6 +314,7 @@ template <int C>
 __global__ void packI8K(const half* __restrict__ W, unsigned char* __restrict__ dst)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (eligibleI8Card(): bf16Kernels() && cc 80..88 && int8Asked())
   const int col = blockIdx.x;
   const int realCol = to80_nperm32(col);
   const int k = threadIdx.x;
@@ -646,6 +647,7 @@ template <int C>
 __global__ void packF16K(const half* __restrict__ W, half* __restrict__ dst)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (eligibleF16Card() or cc 89/120/121 device->native(ptx>=cc))
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)C * C) return;
   const int kk = (int)(e & 31);
