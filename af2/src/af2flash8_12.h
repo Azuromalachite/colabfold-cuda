@@ -54,7 +54,9 @@ constexpr int BQ_RR6      = 128;
 constexpr int RR_RR6      = 6;
 constexpr int WARPS_RR6   = 2;
 constexpr int MT_RR6      = 4;
-constexpr int MIN_N_RR6   = 800;
+// At 800-832, 7 x 128 pads an extra 64 queries versus 13 x 64.
+// Keep the measured 800 floor for explicit trials (including PTM).
+constexpr int MIN_N_RR6   = RR6_AUTO ? 833 : 800;
 constexpr size_t SMEM_RR6 = (size_t)2 * (BQ_RR6 * BK * 2 + RR_RR6 * (BK * D_HEAD + D_HEAD * BK));  // 81,920 B (1 CTA/SM = 12 warps/SM)
 #endif
 
