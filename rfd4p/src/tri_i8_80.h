@@ -30,6 +30,36 @@
 #error "LF_RFD4P_CONTR_FP8_SM89 requires LF_RFD4P_TRIIN8_SM89=1"
 #endif
 
+#ifndef LF_RFD4P_TRIIN_WHOLEK_SM89
+#define LF_RFD4P_TRIIN_WHOLEK_SM89 0
+#endif
+#if LF_RFD4P_TRIIN_WHOLEK_SM89 < 0 || LF_RFD4P_TRIIN_WHOLEK_SM89 > 1
+#error "LF_RFD4P_TRIIN_WHOLEK_SM89 must be 0 or 1"
+#endif
+#if LF_RFD4P_TRIIN_WHOLEK_SM89 && !(LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89)
+#error "LF_RFD4P_TRIIN_WHOLEK_SM89 requires LF_RFD4P_CONTR_FP8_SM89 and LF_RFD4P_TRIIN8_SM89=1"
+#endif
+
+#ifndef LF_RFD4P_GATE_U8_SM89
+#define LF_RFD4P_GATE_U8_SM89 0
+#endif
+#if LF_RFD4P_GATE_U8_SM89 < 0 || LF_RFD4P_GATE_U8_SM89 > 1
+#error "LF_RFD4P_GATE_U8_SM89 must be 0 or 1"
+#endif
+#if LF_RFD4P_GATE_U8_SM89 && !LF_RFD4P_TRIIN8_SM89
+#error "LF_RFD4P_GATE_U8_SM89 requires LF_RFD4P_TRIIN8_SM89=1"
+#endif
+
+#ifndef LF_RFD4P_TRIOUT_ZS_SM89
+#define LF_RFD4P_TRIOUT_ZS_SM89 0
+#endif
+#if LF_RFD4P_TRIOUT_ZS_SM89 < 0 || LF_RFD4P_TRIOUT_ZS_SM89 > 1
+#error "LF_RFD4P_TRIOUT_ZS_SM89 must be 0 or 1"
+#endif
+#if LF_RFD4P_TRIOUT_ZS_SM89 && !LF_RFD4P_GATE_U8_SM89
+#error "LF_RFD4P_TRIOUT_ZS_SM89 requires LF_RFD4P_GATE_U8_SM89=1"
+#endif
+
 #define LF_RFD4P_I8_TRI_ANY (LF_RFD4P_I8_TRI80 || LF_RFD4P_TRIIN8_SM89)
 
 namespace rfd4p {
@@ -81,6 +111,7 @@ struct TriInRunParams {
   int            nGroups;  // 0 => auto (1, 2, or 4 for >=91% wave fill on A100/A30)
   uint8_t*       a8;       // optional e4m3 output [256][cs] (used when launchTriInF8 is called)
   uint8_t*       b8;       // optional e4m3 output [256][cs]
+  uint8_t*       t2u8;     // optional post-sigmoid UNORM8 gate output [pp][384] (255 = qNaN)
   float          abScale;  // global e4m3 scale for a8/b8
   int            transposeAB;  // 0 => outgoing (linear), 1 => incoming (transpose a8/b8, keep t2 original)
 };
@@ -97,6 +128,14 @@ bool launchTriIn(const TriInRunParams& p, cudaStream_t stream);
 #if LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89
 bool triInF8KernelReady();
 bool launchTriInF8(const TriInRunParams& p, cudaStream_t stream);
+#endif
+#if LF_RFD4P_GATE_U8_SM89 && LF_RFD4P_TRIIN8_SM89
+bool triInGateU8KernelReady();
+bool launchTriInGateU8(const TriInRunParams& p, cudaStream_t stream);
+#if LF_RFD4P_CONTR_FP8_SM89
+bool triInF8GateU8KernelReady();
+bool launchTriInF8GateU8(const TriInRunParams& p, cudaStream_t stream);
+#endif
 #endif
 #endif
 

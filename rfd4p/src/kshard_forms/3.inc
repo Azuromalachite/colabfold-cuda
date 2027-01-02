@@ -34,6 +34,16 @@ template __global__ void rfd4p::layerNormInK<8, float, float>(float const*, floa
 template __global__ void rfd4p::triOutK<256, 384, 4, 32, __half, false>(__half const*, float const*, float const*, __half const*, float const*, __half const*, float const*, __half*, __half*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
 template __global__ void rfd4p::triOutK<256, 384, 4, 32, __half, true>(__half const*, float const*, float const*, __half const*, float const*, __half const*, float const*, __half*, __half*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
 template __global__ void rfd4p::triOutK<256, 384, 4, 32, __nv_fp8_e4m3, true>(__half const*, float const*, float const*, __half const*, float const*, __half const*, float const*, __half*, __nv_fp8_e4m3*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
+#if LF_RFD4P_GATE_U8_SM89
+template __global__ void rfd4p::triOutU8K<256, 384, 4, 32, __half, false>(__half const*, float const*, float const*, __half const*, float const*, unsigned char const*, float const*, __half*, __half*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
+#if LF_RFD4P_TRIOUT_ZS_SM89
+template __global__ void rfd4p::triOutU8ZsK<256, 384, 4, 32, __half>(__half const*, float const*, float const*, __half const*, float const*, unsigned char const*, float const*, __half*, __half*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
+template __global__ void rfd4p::triOutU8ZsK<256, 384, 4, 32, __nv_fp8_e4m3>(__half const*, float const*, float const*, __half const*, float const*, unsigned char const*, float const*, __half*, __nv_fp8_e4m3*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
+#else
+template __global__ void rfd4p::triOutU8K<256, 384, 4, 32, __half, true>(__half const*, float const*, float const*, __half const*, float const*, unsigned char const*, float const*, __half*, __half*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
+template __global__ void rfd4p::triOutU8K<256, 384, 4, 32, __nv_fp8_e4m3, true>(__half const*, float const*, float const*, __half const*, float const*, unsigned char const*, float const*, __half*, __nv_fp8_e4m3*, float const*, float const*, float2*, unsigned long, unsigned long, unsigned int, unsigned int);
+#endif
+#endif
 template __global__ void tk90::tok90R3FullK<false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90R3FullK<false, true>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90R3FullK<true, false>(const __grid_constant__ tk90::Params);

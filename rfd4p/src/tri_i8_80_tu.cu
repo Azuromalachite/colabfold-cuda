@@ -29,8 +29,9 @@ constexpr uint64_t RHAD64_SIGNS = 0x9669A55AC33C5AA5ULL;
 
 [[maybe_unused]] constexpr size_t TI_EPI_BYTES  = 6144u;  // 4 warps * 2 (a,b) * 16 ch * 24 halves * 2 B (16B aligned)
 [[maybe_unused]] constexpr size_t TI_META_BYTES = 1024u;  // sRowScale[128] + sMask[128]
-[[maybe_unused]] constexpr size_t TI_SMEM_WHOLE = 49152u + TI_EPI_BYTES + TI_META_BYTES;  // 56,320 B (55.0 KB)
-[[maybe_unused]] constexpr size_t TI_SMEM_RING  = 24576u + TI_META_BYTES;                 // 25,600 B (25.0 KB)
+[[maybe_unused]] constexpr size_t TI_SMEM_WHOLE   = 49152u + TI_EPI_BYTES + TI_META_BYTES;  // 56,320 B (55.0 KB)
+[[maybe_unused]] constexpr size_t TI_SMEM_WHOLE48 = 49152u;                                   // 49,152 B (48.0 KB, 2 CTAs/SM on sm_89!)
+[[maybe_unused]] constexpr size_t TI_SMEM_RING    = 24576u + TI_META_BYTES;                   // 25,600 B (25.0 KB)
 
 __host__ __device__ __forceinline__ int nperm32(int c) {
   const int b = c & ~31, p = c & 31, nt = p >> 3, tig = (p >> 1) & 3, e = p & 1;
@@ -195,13 +196,14 @@ packTriInI8K(TriInPackParams p) {
   if (t == 0) reinterpret_cast<float*>(p.packed + TRI_IN_WQ_BYTES)[bidx] = sc;
 }
 
-template <bool WHOLE_K, int MINB, bool OUT_F8 = false, bool TRANS_AB = false>
+template <bool WHOLE_K, int MINB, bool OUT_F8 = false, bool TRANS_AB = false, bool GATE_U8 = false, bool SMEM48 = false>
 __global__ void __launch_bounds__(128, MINB)
 triInI8K(TriInRunParams p) {
 #if defined(__CUDA_ARCH__) && ((LF_RFD4P_I8_TRI80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_TRIIN8_SM89 && __CUDA_ARCH__ == 890))
+  static_assert(!SMEM48 || (WHOLE_K && OUT_F8), "SMEM48 requires WHOLE_K && OUT_F8");
   constexpr int KS = 12, KC = 6;
   constexpr size_t EPI_BASE  = WHOLE_K ? 49152u : 16384u;
-  constexpr size_t META_BASE = (WHOLE_K ? TI_SMEM_WHOLE : TI_SMEM_RING) - TI_META_BYTES;
+  constexpr size_t META_BASE = SMEM48 ? 24576u : ((WHOLE_K ? TI_SMEM_WHOLE : TI_SMEM_RING) - TI_META_BYTES);
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t smBase = smU32(smem);
   float* sRowScale = reinterpret_cast<float*>(smem + META_BASE);
@@ -363,6 +365,18 @@ triInI8K(TriInRunParams p) {
   }
   __syncthreads();
 
+  float rScaleReg[SMEM48 ? 2 : 1][SMEM48 ? 2 : 1];
+  float rMaskReg[SMEM48 ? 2 : 1][SMEM48 ? 2 : 1];
+  if constexpr (SMEM48) {
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      const int lr0 = warp * 32 + mt * 16 + g;
+      rScaleReg[mt][0] = sRowScale[lr0]; rScaleReg[mt][1] = sRowScale[lr0 + 8];
+      rMaskReg[mt][0]  = sMask[lr0];     rMaskReg[mt][1]  = sMask[lr0 + 8];
+    }
+    __syncthreads();
+  }
+
   const int8_t* wq = reinterpret_cast<const int8_t*>(p.packed);
   const float* sW  = reinterpret_cast<const float*>(p.packed + TRI_IN_WQ_BYTES);
   const int bRow0 = (lane & 7) + 8 * (lane >> 4), bC16 = ((lane >> 3) & 1) << 4;
@@ -478,55 +492,97 @@ triInI8K(TriInRunParams p) {
       for (int mt = 0; mt < 2; ++mt) {
         const int lr0 = warp * 32 + mt * 16 + g;
         const int lr1 = lr0 + 8;
-        const float rs0 = sRowScale[lr0], rs1 = sRowScale[lr1];
-        const float m0  = sMask[lr0],     m1  = sMask[lr1];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int chl = j * 4 + tig;
-          const float ap0 = (float)acc[mt][j][0] * (rs0 * wspA[j]);
-          const float bp0 = (float)acc[mt][j][1] * (rs0 * wspB[j]);
-          const float ag0 = (float)acc[mt][j + 4][0] * (rs0 * wsgA[j]);
-          const float bg0 = (float)acc[mt][j + 4][1] * (rs0 * wsgB[j]);
-          const float ap1 = (float)acc[mt][j][2] * (rs1 * wspA[j]);
-          const float bp1 = (float)acc[mt][j][3] * (rs1 * wspB[j]);
-          const float ag1 = (float)acc[mt][j + 4][2] * (rs1 * wsgA[j]);
-          const float bg1 = (float)acc[mt][j + 4][3] * (rs1 * wsgB[j]);
-          if constexpr (OUT_F8) {
+        const float rs0 = SMEM48 ? rScaleReg[mt][0] : sRowScale[lr0];
+        const float rs1 = SMEM48 ? rScaleReg[mt][1] : sRowScale[lr1];
+        const float m0  = SMEM48 ? rMaskReg[mt][0]  : sMask[lr0];
+        const float m1  = SMEM48 ? rMaskReg[mt][1]  : sMask[lr1];
+        if constexpr (OUT_F8 && SMEM48) {
 #if LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-            Ta8[chl * LDT8 + g]     = qF8(ap0 * sigmApprox(ag0) * m0, p.abScale);
-            Tb8[chl * LDT8 + g]     = qF8(bp0 * sigmApprox(bg0) * m0, p.abScale);
-            Ta8[chl * LDT8 + g + 8] = qF8(ap1 * sigmApprox(ag1) * m1, p.abScale);
-            Tb8[chl * LDT8 + g + 8] = qF8(bp1 * sigmApprox(bg1) * m1, p.abScale);
-#endif
-          } else {
-            Ta[chl * LDT + g]     = __float2half(ap0 * sigmApprox(ag0) * m0);
-            Tb[chl * LDT + g]     = __float2half(bp0 * sigmApprox(bg0) * m0);
-            Ta[chl * LDT + g + 8] = __float2half(ap1 * sigmApprox(ag1) * m1);
-            Tb[chl * LDT + g + 8] = __float2half(bp1 * sigmApprox(bg1) * m1);
+          uint32_t aLo = 0u, aHi = 0u, bLo = 0u, bHi = 0u;
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float ap0 = (float)acc[mt][j][0] * (rs0 * wspA[j]);
+            const float bp0 = (float)acc[mt][j][1] * (rs0 * wspB[j]);
+            const float ag0 = (float)acc[mt][j + 4][0] * (rs0 * wsgA[j]);
+            const float bg0 = (float)acc[mt][j + 4][1] * (rs0 * wsgB[j]);
+            const float ap1 = (float)acc[mt][j][2] * (rs1 * wspA[j]);
+            const float bp1 = (float)acc[mt][j][3] * (rs1 * wspB[j]);
+            const float ag1 = (float)acc[mt][j + 4][2] * (rs1 * wsgA[j]);
+            const float bg1 = (float)acc[mt][j + 4][3] * (rs1 * wsgB[j]);
+            aLo |= (uint32_t)qF8(ap0 * sigmApprox(ag0) * m0, p.abScale) << (j * 8);
+            bLo |= (uint32_t)qF8(bp0 * sigmApprox(bg0) * m0, p.abScale) << (j * 8);
+            aHi |= (uint32_t)qF8(ap1 * sigmApprox(ag1) * m1, p.abScale) << (j * 8);
+            bHi |= (uint32_t)qF8(bp1 * sigmApprox(bg1) * m1, p.abScale) << (j * 8);
           }
-        }
-        __syncwarp();
-        if constexpr (OUT_F8) {
-          const int isB = lane >> 4;
           const int chl = lane & 15;
+          const int jb = (chl >> 2) * 8;
+          const int srcTig = chl & 3;
+          auto gather4 = [&](uint32_t src, int rBase) -> uint32_t {
+            const uint32_t b0 = (__shfl_sync(0xffffffffu, src, (rBase + 0) * 4 + srcTig) >> jb) & 0xffu;
+            const uint32_t b1 = (__shfl_sync(0xffffffffu, src, (rBase + 1) * 4 + srcTig) >> jb) & 0xffu;
+            const uint32_t b2 = (__shfl_sync(0xffffffffu, src, (rBase + 2) * 4 + srcTig) >> jb) & 0xffu;
+            const uint32_t b3 = (__shfl_sync(0xffffffffu, src, (rBase + 3) * 4 + srcTig) >> jb) & 0xffu;
+            return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+          };
+          const uint4 outA = make_uint4(gather4(aLo, 0), gather4(aLo, 4), gather4(aHi, 0), gather4(aHi, 4));
+          const uint4 outB = make_uint4(gather4(bLo, 0), gather4(bLo, 4), gather4(bHi, 0), gather4(bHi, 4));
+          const int isB = lane >> 4;
           const size_t q = row0 + (size_t)(warp * 32 + mt * 16);
           if (q + 16u <= p.cs) {
             const size_t at = (size_t)(t * 16 + chl) * p.cs + q;
             uint8_t* dst = isB ? p.b8 : p.a8;
-            const uint8_t* src = (isB ? Tb8 : Ta8) + chl * LDT8;
-            *reinterpret_cast<uint4*>(dst + at) = *reinterpret_cast<const uint4*>(src);
+            *reinterpret_cast<uint4*>(dst + at) = isB ? outB : outA;
           }
+#endif
         } else {
-          const int chl = lane >> 1;
-          const int r8  = (lane & 1) * 8;
-          const size_t q = row0 + (size_t)(warp * 32 + mt * 16 + r8);
-          if (q < p.cs) {
-            const size_t at = (size_t)(t * 16 + chl) * p.cs + q;
-            *reinterpret_cast<uint4*>(p.a + at) = *reinterpret_cast<const uint4*>(Ta + chl * LDT + r8);
-            *reinterpret_cast<uint4*>(p.b + at) = *reinterpret_cast<const uint4*>(Tb + chl * LDT + r8);
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int chl = j * 4 + tig;
+            const float ap0 = (float)acc[mt][j][0] * (rs0 * wspA[j]);
+            const float bp0 = (float)acc[mt][j][1] * (rs0 * wspB[j]);
+            const float ag0 = (float)acc[mt][j + 4][0] * (rs0 * wsgA[j]);
+            const float bg0 = (float)acc[mt][j + 4][1] * (rs0 * wsgB[j]);
+            const float ap1 = (float)acc[mt][j][2] * (rs1 * wspA[j]);
+            const float bp1 = (float)acc[mt][j][3] * (rs1 * wspB[j]);
+            const float ag1 = (float)acc[mt][j + 4][2] * (rs1 * wsgA[j]);
+            const float bg1 = (float)acc[mt][j + 4][3] * (rs1 * wsgB[j]);
+            if constexpr (OUT_F8) {
+#if LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+              Ta8[chl * LDT8 + g]     = qF8(ap0 * sigmApprox(ag0) * m0, p.abScale);
+              Tb8[chl * LDT8 + g]     = qF8(bp0 * sigmApprox(bg0) * m0, p.abScale);
+              Ta8[chl * LDT8 + g + 8] = qF8(ap1 * sigmApprox(ag1) * m1, p.abScale);
+              Tb8[chl * LDT8 + g + 8] = qF8(bp1 * sigmApprox(bg1) * m1, p.abScale);
+#endif
+            } else {
+              Ta[chl * LDT + g]     = __float2half(ap0 * sigmApprox(ag0) * m0);
+              Tb[chl * LDT + g]     = __float2half(bp0 * sigmApprox(bg0) * m0);
+              Ta[chl * LDT + g + 8] = __float2half(ap1 * sigmApprox(ag1) * m1);
+              Tb[chl * LDT + g + 8] = __float2half(bp1 * sigmApprox(bg1) * m1);
+            }
           }
+          __syncwarp();
+          if constexpr (OUT_F8) {
+            const int isB = lane >> 4;
+            const int chl = lane & 15;
+            const size_t q = row0 + (size_t)(warp * 32 + mt * 16);
+            if (q + 16u <= p.cs) {
+              const size_t at = (size_t)(t * 16 + chl) * p.cs + q;
+              uint8_t* dst = isB ? p.b8 : p.a8;
+              const uint8_t* src = (isB ? Tb8 : Ta8) + chl * LDT8;
+              *reinterpret_cast<uint4*>(dst + at) = *reinterpret_cast<const uint4*>(src);
+            }
+          } else {
+            const int chl = lane >> 1;
+            const int r8  = (lane & 1) * 8;
+            const size_t q = row0 + (size_t)(warp * 32 + mt * 16 + r8);
+            if (q < p.cs) {
+              const size_t at = (size_t)(t * 16 + chl) * p.cs + q;
+              *reinterpret_cast<uint4*>(p.a + at) = *reinterpret_cast<const uint4*>(Ta + chl * LDT + r8);
+              *reinterpret_cast<uint4*>(p.b + at) = *reinterpret_cast<const uint4*>(Tb + chl * LDT + r8);
+            }
+          }
+          __syncwarp();
         }
-        __syncwarp();
       }
     } else {
       const int cTileBase = (t - TRI_IN_NAB64) * 64;
@@ -553,16 +609,36 @@ triInI8K(TriInRunParams p) {
               dstQ = qOrig;
             }
             if (writeT2) {
-              const float rs = sRowScale[lr];
-              uint4 out4;
-              half2* oh = reinterpret_cast<half2*>(&out4);
-              #pragma unroll
-              for (int nt = 0; nt < 4; ++nt) {
-                const float y0 = (float)acc[mt][grp32 * 4 + nt][halfRow * 2 + 0] * (rs * ws[2 * nt]);
-                const float y1 = (float)acc[mt][grp32 * 4 + nt][halfRow * 2 + 1] * (rs * ws[2 * nt + 1]);
-                oh[nt] = __floats2half2_rn(y0, y1);
+              const float rs = SMEM48 ? rScaleReg[mt][halfRow] : sRowScale[lr];
+              if constexpr (GATE_U8) {
+                auto encGateU8 = [](float y) -> uint32_t {
+                  const float h = __half2float(__float2half_rn(y));
+                  if (!(h == h)) return 255u;
+                  const float pr = sigmApprox(h);
+                  const int q = __float2int_rn(pr * 254.0f);
+                  return (uint32_t)(q < 0 ? 0 : (q > 254 ? 254 : q));
+                };
+                uint32_t lo = 0u, hi = 0u;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                  const float y0 = (float)acc[mt][grp32 * 4 + nt][halfRow * 2 + 0] * (rs * ws[2 * nt]);
+                  const float y1 = (float)acc[mt][grp32 * 4 + nt][halfRow * 2 + 1] * (rs * ws[2 * nt + 1]);
+                  const uint32_t u0 = encGateU8(y0), u1 = encGateU8(y1);
+                  if (nt < 2) lo |= (u0 << (nt * 16)) | (u1 << (nt * 16 + 8));
+                  else        hi |= (u0 << ((nt - 2) * 16)) | (u1 << ((nt - 2) * 16 + 8));
+                }
+                *reinterpret_cast<uint2*>(p.t2u8 + dstQ * TRI_C + col) = make_uint2(lo, hi);
+              } else {
+                uint4 out4;
+                half2* oh = reinterpret_cast<half2*>(&out4);
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                  const float y0 = (float)acc[mt][grp32 * 4 + nt][halfRow * 2 + 0] * (rs * ws[2 * nt]);
+                  const float y1 = (float)acc[mt][grp32 * 4 + nt][halfRow * 2 + 1] * (rs * ws[2 * nt + 1]);
+                  oh[nt] = __floats2half2_rn(y0, y1);
+                }
+                *reinterpret_cast<uint4*>(p.t2 + dstQ * TRI_C + col) = out4;
               }
-              *reinterpret_cast<uint4*>(p.t2 + dstQ * TRI_C + col) = out4;
             }
           }
         }
@@ -673,7 +749,18 @@ bool triInF8KernelReady() {
         return a.ptxVersion == 89 && a.binaryVersion == 89 &&
                a.maxThreadsPerBlock >= 128 && a.numRegs >= 32 && a.sharedSizeBytes <= 1024u;
       };
-      ready = (attrOk(a0) && attrOk(a1) && attrOk(a2) && attrOk(a3)) ? 1 : 0;
+      bool ok = attrOk(a0) && attrOk(a1) && attrOk(a2) && attrOk(a3);
+#if LF_RFD4P_TRIIN_WHOLEK_SM89
+      cudaFuncAttributes aw0{}, aw1{};
+      if (cudaFuncGetAttributes(&aw0, triInI8K<true, 2, true, false, false, true>) != cudaSuccess ||
+          cudaFuncGetAttributes(&aw1, triInI8K<true, 2, true, true, false, true>) != cudaSuccess) {
+        cudaGetLastError();
+        ok = false;
+      } else {
+        ok = ok && attrOk(aw0) && attrOk(aw1);
+      }
+#endif
+      ready = ok ? 1 : 0;
     }
   }
   return ready == 1;
@@ -689,6 +776,39 @@ bool launchTriInF8(const TriInRunParams& p, cudaStream_t stream) {
     rp.nGroups = (rowTiles < 256u) ? 4 : ((rowTiles < 512u) ? 2 : 1);
   }
   const dim3 grid = (rp.nGroups > 1) ? dim3((unsigned)rp.nGroups, (unsigned)rowTiles) : dim3((unsigned)rowTiles, 1u);
+#if LF_RFD4P_TRIIN_WHOLEK_SM89
+  if (maxSmemPerSm() >= 98304) {
+    static thread_local int attr48_0 = 0, attr48_1 = 0, attr48Dev = -1;
+    int curDev = -1;
+    if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); curDev = -1; }
+    if (curDev >= 0 && attr48Dev != curDev) { attr48Dev = curDev; attr48_0 = 0; attr48_1 = 0; }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) ||
+                           (cap != cudaStreamCaptureStatusNone);
+    if (cap != cudaStreamCaptureStatusNone) cudaGetLastError();
+    if (rp.transposeAB) {
+      if (attr48_1 == 0 && !capturing) {
+        if (cudaFuncSetAttribute(triInI8K<true, 2, true, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)TI_SMEM_WHOLE48) != cudaSuccess) { cudaGetLastError(); attr48_1 = -1; }
+        else attr48_1 = 1;
+      }
+      if (attr48_1 > 0) {
+        triInI8K<true, 2, true, true, false, true><<<grid, 128, TI_SMEM_WHOLE48, stream>>>(rp);
+        return true;
+      }
+    } else {
+      if (attr48_0 == 0 && !capturing) {
+        if (cudaFuncSetAttribute(triInI8K<true, 2, true, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)TI_SMEM_WHOLE48) != cudaSuccess) { cudaGetLastError(); attr48_0 = -1; }
+        else attr48_0 = 1;
+      }
+      if (attr48_0 > 0) {
+        triInI8K<true, 2, true, false, false, true><<<grid, 128, TI_SMEM_WHOLE48, stream>>>(rp);
+        return true;
+      }
+    }
+  }
+#endif
   if (maxSmemPerSm() >= 131072) {
     static thread_local int attrW0 = 0, attrW1 = 0, attrDev = -1;
     int curDev = -1;
@@ -739,6 +859,171 @@ bool launchTriInF8(const TriInRunParams& p, cudaStream_t stream) {
   else triInI8K<false, 2, true, false><<<grid, 128, TI_SMEM_RING, stream>>>(rp);
   return true;
 }
+#endif
+
+#if LF_RFD4P_GATE_U8_SM89 && LF_RFD4P_TRIIN8_SM89
+bool triInGateU8KernelReady() {
+  static thread_local int ready = -1, readyDev = -1;
+  int curDev = -1;
+  if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); return false; }
+  if (readyDev != curDev) { readyDev = curDev; ready = -1; }
+  if (ready < 0) {
+    cudaFuncAttributes a0{}, a1{};
+    if (cudaFuncGetAttributes(&a0, triInI8K<true, 2, false, false, true, false>) != cudaSuccess ||
+        cudaFuncGetAttributes(&a1, triInI8K<false, 2, false, false, true, false>) != cudaSuccess) {
+      cudaGetLastError();
+      ready = 0;
+    } else {
+      auto attrOk = [](const cudaFuncAttributes& a) {
+        return a.ptxVersion == 89 && a.binaryVersion == 89 &&
+               a.maxThreadsPerBlock >= 128 && a.numRegs >= 32 && a.sharedSizeBytes <= 1024u;
+      };
+      ready = (attrOk(a0) && attrOk(a1)) ? 1 : 0;
+    }
+  }
+  return ready == 1;
+}
+
+bool launchTriInGateU8(const TriInRunParams& p, cudaStream_t stream) {
+  if (p.pp < TRI_IN_MIN_PAIRS || (p.gn != 0u && p.gn < (unsigned)TRI_IN_MIN_N)) return false;
+  if (p.cs < p.pp || (p.cs & 7u) != 0 || !p.t2u8 || !triInGateU8KernelReady()) return false;
+  TriInRunParams rp = p;
+  const size_t rowTiles = (rp.pp + 127u) / 128u;
+  if (rp.nGroups <= 0) rp.nGroups = (rowTiles < 256u) ? 4 : ((rowTiles < 512u) ? 2 : 1);
+  const dim3 grid = (rp.nGroups > 1) ? dim3((unsigned)rp.nGroups, (unsigned)rowTiles) : dim3((unsigned)rowTiles, 1u);
+  if (maxSmemPerSm() >= 131072) {
+    static thread_local int attrW = 0, attrDev = -1;
+    int curDev = -1;
+    if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); curDev = -1; }
+    if (curDev >= 0 && attrDev != curDev) { attrDev = curDev; attrW = 0; }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) || (cap != cudaStreamCaptureStatusNone);
+    if (cap != cudaStreamCaptureStatusNone) cudaGetLastError();
+    if (attrW == 0 && !capturing) {
+      if (cudaFuncSetAttribute(triInI8K<true, 2, false, false, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               (int)TI_SMEM_WHOLE) != cudaSuccess) { cudaGetLastError(); attrW = -1; }
+      else attrW = 1;
+    }
+    if (attrW > 0) {
+      triInI8K<true, 2, false, false, true, false><<<grid, 128, TI_SMEM_WHOLE, stream>>>(rp);
+      return true;
+    }
+  }
+  triInI8K<false, 2, false, false, true, false><<<grid, 128, TI_SMEM_RING, stream>>>(rp);
+  return true;
+}
+
+#if LF_RFD4P_CONTR_FP8_SM89
+bool triInF8GateU8KernelReady() {
+  static thread_local int ready = -1, readyDev = -1;
+  int curDev = -1;
+  if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); return false; }
+  if (readyDev != curDev) { readyDev = curDev; ready = -1; }
+  if (ready < 0) {
+    cudaFuncAttributes a0{}, a1{}, a2{}, a3{};
+    if (cudaFuncGetAttributes(&a0, triInI8K<true, 2, true, false, true, false>) != cudaSuccess ||
+        cudaFuncGetAttributes(&a1, triInI8K<true, 2, true, true, true, false>) != cudaSuccess ||
+        cudaFuncGetAttributes(&a2, triInI8K<false, 2, true, false, true, false>) != cudaSuccess ||
+        cudaFuncGetAttributes(&a3, triInI8K<false, 2, true, true, true, false>) != cudaSuccess) {
+      cudaGetLastError();
+      ready = 0;
+    } else {
+      auto attrOk = [](const cudaFuncAttributes& a) {
+        return a.ptxVersion == 89 && a.binaryVersion == 89 &&
+               a.maxThreadsPerBlock >= 128 && a.numRegs >= 32 && a.sharedSizeBytes <= 1024u;
+      };
+      bool ok = attrOk(a0) && attrOk(a1) && attrOk(a2) && attrOk(a3);
+#if LF_RFD4P_TRIIN_WHOLEK_SM89
+      cudaFuncAttributes aw0{}, aw1{};
+      if (cudaFuncGetAttributes(&aw0, triInI8K<true, 2, true, false, true, true>) != cudaSuccess ||
+          cudaFuncGetAttributes(&aw1, triInI8K<true, 2, true, true, true, true>) != cudaSuccess) {
+        cudaGetLastError();
+        ok = false;
+      } else {
+        ok = ok && attrOk(aw0) && attrOk(aw1);
+      }
+#endif
+      ready = ok ? 1 : 0;
+    }
+  }
+  return ready == 1;
+}
+
+bool launchTriInF8GateU8(const TriInRunParams& p, cudaStream_t stream) {
+  if (p.pp < TRI_IN_MIN_PAIRS || (p.gn != 0u && p.gn < (unsigned)TRI_IN_MIN_N)) return false;
+  if (p.cs < p.pp || (p.cs & 15u) != 0 || !p.t2u8 || !triInF8GateU8KernelReady()) return false;
+  if (p.transposeAB && (p.gn == 0u || p.gnp < p.gn)) return false;
+  TriInRunParams rp = p;
+  const size_t rowTiles = (rp.pp + 127u) / 128u;
+  if (rp.nGroups <= 0) rp.nGroups = (rowTiles < 256u) ? 4 : ((rowTiles < 512u) ? 2 : 1);
+  const dim3 grid = (rp.nGroups > 1) ? dim3((unsigned)rp.nGroups, (unsigned)rowTiles) : dim3((unsigned)rowTiles, 1u);
+#if LF_RFD4P_TRIIN_WHOLEK_SM89
+  if (maxSmemPerSm() >= 98304) {
+    static thread_local int attr48_0 = 0, attr48_1 = 0, attr48Dev = -1;
+    int curDev = -1;
+    if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); curDev = -1; }
+    if (curDev >= 0 && attr48Dev != curDev) { attr48Dev = curDev; attr48_0 = 0; attr48_1 = 0; }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) || (cap != cudaStreamCaptureStatusNone);
+    if (cap != cudaStreamCaptureStatusNone) cudaGetLastError();
+    if (rp.transposeAB) {
+      if (attr48_1 == 0 && !capturing) {
+        if (cudaFuncSetAttribute(triInI8K<true, 2, true, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)TI_SMEM_WHOLE48) != cudaSuccess) { cudaGetLastError(); attr48_1 = -1; }
+        else attr48_1 = 1;
+      }
+      if (attr48_1 > 0) {
+        triInI8K<true, 2, true, true, true, true><<<grid, 128, TI_SMEM_WHOLE48, stream>>>(rp);
+        return true;
+      }
+    } else {
+      if (attr48_0 == 0 && !capturing) {
+        if (cudaFuncSetAttribute(triInI8K<true, 2, true, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)TI_SMEM_WHOLE48) != cudaSuccess) { cudaGetLastError(); attr48_0 = -1; }
+        else attr48_0 = 1;
+      }
+      if (attr48_0 > 0) {
+        triInI8K<true, 2, true, false, true, true><<<grid, 128, TI_SMEM_WHOLE48, stream>>>(rp);
+        return true;
+      }
+    }
+  }
+#endif
+  if (maxSmemPerSm() >= 131072) {
+    static thread_local int attrW0 = 0, attrW1 = 0, attrDev = -1;
+    int curDev = -1;
+    if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); curDev = -1; }
+    if (curDev >= 0 && attrDev != curDev) { attrDev = curDev; attrW0 = 0; attrW1 = 0; }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) || (cap != cudaStreamCaptureStatusNone);
+    if (cap != cudaStreamCaptureStatusNone) cudaGetLastError();
+    if (rp.transposeAB) {
+      if (attrW1 == 0 && !capturing) {
+        if (cudaFuncSetAttribute(triInI8K<true, 2, true, true, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)TI_SMEM_WHOLE) != cudaSuccess) { cudaGetLastError(); attrW1 = -1; }
+        else attrW1 = 1;
+      }
+      if (attrW1 > 0) {
+        triInI8K<true, 2, true, true, true, false><<<grid, 128, TI_SMEM_WHOLE, stream>>>(rp);
+        return true;
+      }
+    } else {
+      if (attrW0 == 0 && !capturing) {
+        if (cudaFuncSetAttribute(triInI8K<true, 2, true, false, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)TI_SMEM_WHOLE) != cudaSuccess) { cudaGetLastError(); attrW0 = -1; }
+        else attrW0 = 1;
+      }
+      if (attrW0 > 0) {
+        triInI8K<true, 2, true, false, true, false><<<grid, 128, TI_SMEM_WHOLE, stream>>>(rp);
+        return true;
+      }
+    }
+  }
+  if (rp.transposeAB) triInI8K<false, 2, true, true, true, false><<<grid, 128, TI_SMEM_RING, stream>>>(rp);
+  else triInI8K<false, 2, true, false, true, false><<<grid, 128, TI_SMEM_RING, stream>>>(rp);
+  return true;
+}
+#endif
 #endif
 
 #else
