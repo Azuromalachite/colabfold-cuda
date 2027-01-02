@@ -70,12 +70,27 @@ inline size_t scratchBytes(int np, int C) {
 
 #if LF_TRI_JLM0_GRAM > 0
 // Opt-in deterministic ranking heuristic (NOT an unbiased random estimator):
-// single-kernel, zero-scratch, coalesced uint4 row-major Gram-trace energy estimate.
-//   OUT: e[c] = sum_{p,q} (A[c, r_p, :] . B[c, r_q, :])^2                      (PSD >= 0)
+// single-kernel, coalesced uint4 row-major Gram-trace energy estimate with no intermediate
+// projection buffer (1,280 B scratch at C=128).
+//   OUT: e[c] = sum_{p,q} (A[c, r_p, :] . B[c, r_q, :])^2                           (PSD >= 0)
 //   IN : e[c] = sum_{p,q} (A[c, r_p, :] . A[c, r_q, :])*(B[c, r_p, :] . B[c, r_q, :]) (PSD >= 0)
-// Uses golden-ratio Weyl rows (0 duplicates for all N in [256, 6144], eliminates period-32 aliasing).
+// Golden-ratio Weyl rows (0 duplicates for all N in [256, 6144]) reduce fixed-grid period-32
+// aliasing (fixes N=256 across all 32 shifts for M=16/32; specific lengths such as np=2304/3728
+// can still split 8/8 mod 32).
 // Full non-finite coverage of skipped channels relies on the upstream producer's stored-bf16 ovf check
 // (gated via abChecked in tricontract.cuh); sampled-row check below is defense-in-depth.
+#ifndef LF_TRI_JLM0_STANDALONE
+inline unsigned* producerOvfSlot(int np, size_t cs, int C) {
+  if (ccOf() < 80 || ccOf() >= 89 || !int8Asked() || !approxAllowed(2)) return nullptr;
+  if (np < 256 || np > 6144 || cs != (size_t)np * (size_t)np || C <= 0 || C > 128) return nullptr;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return nullptr;
+  if (!capturingNow()) (void)fl90::pvOvfDev();
+  unsigned* ovf = fl90::pvOvfSlot();
+  if (ovf) fl90::PV_HACC_USED = true;
+  return ovf;
+}
+#endif
+
 __device__ __forceinline__ int gramWeylRow(int p, int N) {
   const uint32_t h = (uint32_t)(p + 1) * 2654435761u;
   return (int)(((uint64_t)h * (uint64_t)(uint32_t)N) >> 32);
@@ -99,8 +114,9 @@ gramEstK(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ 
   const __nv_bfloat16* ac = A + (size_t)c * cs;
   const __nv_bfloat16* bc = B + (size_t)c * cs;
   constexpr int KTILE = 256;
-  __shared__ uint32_t smA[M][KTILE / 2];
-  __shared__ uint32_t smB[M][KTILE / 2];
+  constexpr int SM_STRIDE = KTILE / 2 + 1;  // 129 words: avoids 16/32-way bank conflicts across rows
+  __shared__ uint32_t smA[M][SM_STRIDE];
+  __shared__ uint32_t smB[M][SM_STRIDE];
   __shared__ float smG[M][M];
   __shared__ float smG2[OUT ? 1 : M][OUT ? 1 : M];
   __shared__ int smNF;

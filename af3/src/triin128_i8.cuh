@@ -715,12 +715,16 @@ inline bool run(const float* pair, const float* mask, const float* sc, const flo
   if (!ensureAttr()) return false;
   const unsigned grid = (unsigned)((pp + 127u) / 128u);
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
-  unsigned* ovf = nullptr;
-  if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
-    if (!capturingNow()) (void)fl90::pvOvfDev();
-    ovf = fl90::pvOvfSlot();
-    if (ovf) fl90::PV_HACC_USED = true;
-  }
+  unsigned* ovf = (ccOf() >= 80 && ccOf() < 89 && int8Asked() && approxAllowed(2) &&
+                   np >= 256 && np <= 6144 && cs == (size_t)np * (size_t)np &&
+                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
+                      ? ([&]() -> unsigned* {
+                          if (!capturingNow()) (void)fl90::pvOvfDev();
+                          unsigned* s = fl90::pvOvfSlot();
+                          if (s) fl90::PV_HACC_USED = true;
+                          return s;
+                        })()
+                      : nullptr;
   triIn128Stream80K<PT, HAD><<<grid, 128, SMEM_STREAM, STREAM>>>(
       reinterpret_cast<const PT*>(pair), mask, sc, of, pw, a, b, t2, n, np, cs, liveAb64, ovf);
   if (abChecked) *abChecked = (ovf != nullptr);

@@ -3761,10 +3761,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                  pairfuse80::FUSE_TIN.a == ab && pairfuse80::FUSE_TIN.b == bb &&
                                  pairfuse80::FUSE_TIN.t2 == t2 && pairfuse80::FUSE_TIN.np == np &&
                                  pairfuse80::FUSE_TIN.cs == cs;
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
           const bool abCheckedFromTin = skipTin80 && pairfuse80::FUSE_TIN.abChecked;
           if (skipTin80) pairfuse80::FUSE_TIN = {};
           bool i8In = skipTin80;
           bool abChecked = abCheckedFromTin;
+#else
+          if (skipTin80) pairfuse80::FUSE_TIN = {};
+          bool i8In = skipTin80;
+#endif
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 448 || ((LF_TOUTW16_384 & 1) && CC == 384)) {
             if (!outgoing && tinw90::FUSE_TOUT16.done && tinw90::FUSE_TOUT16.C == CC &&
@@ -3893,15 +3898,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                     return;
                   }
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
-                  unsigned* tiOvf = nullptr;
-                  if (CC == 128 && C == 128 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
-                    if (!capturingNow()) (void)fl90::pvOvfDev();
-                    tiOvf = fl90::pvOvfSlot();
-                    if (tiOvf) fl90::PV_HACC_USED = true;
-                  }
+                  unsigned* tiOvf = (CC == 128 && C == 128) ? tri_jlm0::producerOvfSlot(np, cs, C) : nullptr;
                   kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
                     pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, tiOvf);
-                  if (CC == 128 && C == 128 && tiOvf) abChecked = true;
+                  if (tiOvf) abChecked = true;
 #else
                   kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
                     pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, nullptr);

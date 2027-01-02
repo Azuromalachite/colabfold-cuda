@@ -4401,12 +4401,7 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
   if (it == CACHE.tin.end()) return false;
   if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
-  unsigned* ovf = nullptr;
-  if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
-    if (!capturingNow()) (void)fl90::pvOvfDev();
-    ovf = fl90::pvOvfSlot();
-    if (ovf) fl90::PV_HACC_USED = true;
-  }
+  unsigned* ovf = tri_jlm0::producerOvfSlot(np, cs, 128);
   toutTin80I8K<<<(unsigned)ctas, 256, SMEM_TOUT_TIN_I8, STREAM>>>(
       prod, cnScale, cnOffset, it->second.w0, t2, pair, mask, inLnScale, inLnOffset,
       it->second.w1, aIn, bIn, n, np, cs, abLim, ovf);

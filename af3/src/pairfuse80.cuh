@@ -2997,7 +2997,9 @@ struct FuseTinState {
   const half* WgateIn = nullptr;
   const half* WgIn = nullptr;
 #endif
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
   bool abChecked = false;
+#endif
 };
 struct FuseGinState {
   bool want = false, done = false;
@@ -3255,7 +3257,6 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
                                    FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn,
                                    aIn, bIn, n, np, cs, FUSE_TIN.abLim, Kout)) {
     FUSE_TIN.done = true;
-    FUSE_TIN.abChecked = false;
     FUSE_TIN.a = aIn;
     FUSE_TIN.b = bIn;
     FUSE_TIN.t2 = t2;
@@ -3286,12 +3287,7 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
       if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
       const half* woutt = triangleOutTiles(Wout, 128, 32);
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
-      unsigned* v2Ovf = nullptr;
-      if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
-        if (!capturingNow()) (void)fl90::pvOvfDev();
-        v2Ovf = fl90::pvOvfSlot();
-        if (v2Ovf) fl90::PV_HACC_USED = true;
-      }
+      unsigned* v2Ovf = tri_jlm0::producerOvfSlot(np, cs, 128);
 #if LF_TRICONTRACT_H16_SM86
       toutTin80V2K<false><<<(unsigned)ctas128, 256, SMEM_TOUT_TIN_V2, STREAM>>>(
           prod, cnScale, cnOffset, woutt, t2, pair, FUSE_TIN.mask,
@@ -3314,7 +3310,6 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
           FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, aIn, bIn, n, np, cs, FUSE_TIN.abLim);
 #endif
       FUSE_TIN.done = true;
-      FUSE_TIN.abChecked = false;
 #endif
       FUSE_TIN.a = aIn;
       FUSE_TIN.b = bIn;
