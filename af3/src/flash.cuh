@@ -3299,10 +3299,18 @@ inline constexpr bool fg2r64Dense16Auto = false;
 #if LF_FG2R64_40K_DENSE16 && LF_FLASH64_SM80 && LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
 inline LF_TLS bool fg2r64Dense16Job = false;
 #endif
+#include "crossqk_sm80.cuh"
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
                     size_t outPosStride = 0) {
+#if LF_TRIATTN_CROSSQK_SM80
+  if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
+                (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
+    if (crossqk_sm80::run32<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
+      return;
+  }
+#endif
 #if LF_CERTFLASH80_GRID
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
@@ -6136,6 +6144,14 @@ LF_ONCE_H void flashGridHalfRun(const half* qkvg, const half* bias, int stride, 
       }
 #endif
       if (flash2RA16() && !fg2rl2Retry(n)) {
+#if LF_TRIATTN_CROSSQK_SM80 && (LF_TRIATTN_CROSSQK_SM89 || LF_TRIATTN_CROSSQK_SM120)
+        if constexpr (D == 32) {
+          const size_t W = (size_t)heads * D;
+          if (ccOf() != 80 && crossqk_sm80::run32<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                                        (size_t)n * 4 * W, 4 * W, (size_t)n * W, W))
+            return;
+        }
+#endif
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
         {
           const size_t W = (size_t)heads * D;
@@ -7212,6 +7228,10 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
         return true;
 #endif
       if (flash2RA16() && !fg2rl2Retry(n)) {
+#if LF_TRIATTN_CROSSQK_SM80 && (LF_TRIATTN_CROSSQK_SM89 || LF_TRIATTN_CROSSQK_SM120)
+        if (ccOf() != 80 && crossqk_sm80::run32<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops))
+          return true;
+#endif
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
         if (flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                             rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
