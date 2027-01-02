@@ -122,7 +122,7 @@ __device__ __forceinline__ unsigned warpMaxBits(unsigned u) {
 template <int K_FIXED>
 __global__ void __launch_bounds__(256)
 quantRowRht64FixedK(const half* __restrict__ X, int8_t* __restrict__ Q, float* __restrict__ Sc, int rows)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5;
@@ -172,7 +172,7 @@ template <int K_FIXED>
 __global__ void __launch_bounds__(256)
 packWeightRht64FullK(const half* __restrict__ W, int8_t* __restrict__ W8, float* __restrict__ WSc,
                      int N, int swigluMode, int I)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5;
@@ -225,7 +225,7 @@ __global__ void __launch_bounds__(256, 2)
 diffRht64KFull_128x128K(const int8_t* __restrict__ A, const float* __restrict__ ASc,
                         const int8_t* __restrict__ B, const float* __restrict__ BSc,
                         half* __restrict__ Out, int rows, int K, int N, int ldy, float alpha)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
@@ -351,7 +351,7 @@ diffRht64KFull_128x128K(const int8_t* __restrict__ A, const float* __restrict__ 
 // ---- v2 K_GRP=128 fallback kernels (preserved behind LF_DIFF_I8_RHT64_KFULL=0) ----
 __global__ void __launch_bounds__(256)
 quantRowRht64_128K(const half* __restrict__ X, int8_t* __restrict__ Q, float* __restrict__ Sc, int rows, int K)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -417,7 +417,7 @@ quantRowRht64_128K(const half* __restrict__ X, int8_t* __restrict__ Q, float* __
 __global__ void __launch_bounds__(256)
 packWeightRht64_128K(const half* __restrict__ W, int8_t* __restrict__ W8, float* __restrict__ WSc,
                      int K, int N, bool swiglu2, int I)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -481,7 +481,7 @@ __global__ void __launch_bounds__(256, 2)
 diffRht64Gemm128x64_8wK(const int8_t* __restrict__ A, const float* __restrict__ ASc,
                         const int8_t* __restrict__ B, const float* __restrict__ BSc,
                         half* __restrict__ Out, int rows, int K, int N, int ldy, float alpha)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
@@ -614,7 +614,7 @@ __global__ void __launch_bounds__(256, 2)
 diffRht64KFull_Swiglu3_128x96K(const int8_t* __restrict__ A, const float* __restrict__ ASc,
                                const int8_t* __restrict__ B, const float* __restrict__ BSc,
                                half* __restrict__ Out, int rows, int K, int N, int I)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];

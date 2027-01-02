@@ -554,7 +554,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     int biasStride, const float* __restrict__ mask, half* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale,
     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0,
     int qlo = 0, int qhi = 0, int biasRows = 0)
-#if LF_OWN(4)
+#if LF_OWN_AF3(4, 12)
 {
   // flashGridHalfAt and flashStridedAt stage in registers only on ccMajor() < 8.
   // Only flashGridHalfLaunch asks for two warps at D48, if four warps do not fit.
@@ -2454,7 +2454,7 @@ __global__ void __launch_bounds__(128, fitBlocks(3, 49152))
 flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 64, BQ = 64, LDK = 32, LDB = 64, NTR = 64;
@@ -2879,7 +2879,7 @@ __global__ void __launch_bounds__(128, 4)
 flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
   constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 64, BQ = 64, LDK = 32, LDB = 64, NTR = 64;

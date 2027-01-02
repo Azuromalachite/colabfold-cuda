@@ -110,8 +110,6 @@ template __global__ void pairfuse80::goutTrans80V2K<0>(__half const*, __half con
 template __global__ void pairfuse80::goutTrans80V2K<16>(__half const*, __half const*, float const*, float*, float const*, float const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pairfuse80::toutTin80V2K<false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, float*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, int, int, unsigned long, int, float const*);
 template __global__ void pairfuse80::toutTin80V2K<true>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, float*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, int, int, unsigned long, int, float const*);
-template __global__ void pairmega::pairCondMegaBiasK<false>(const __grid_constant__ pairmega::Params);
-template __global__ void pairmega::pairCondMegaBiasK<true>(const __grid_constant__ pairmega::Params);
 template __global__ void ptc::kMajorK<false>(__half const*, __half*, int, int, int);
 template __global__ void ptc::kMajorK<true>(__half const*, __half*, int, int, int);
 template __global__ void ptc::transTc<1>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __nv_bfloat16*, float const*, float const*, unsigned long);

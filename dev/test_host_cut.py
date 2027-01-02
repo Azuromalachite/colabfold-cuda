@@ -167,9 +167,16 @@ class CutTests(unittest.TestCase):
         # Partition is disjoint and covers every form (1 in unhalved branch + 1 in h1/h2).
         for i in range(5):
             self.assertEqual(s2.count(f'void k<{i}>();'), 2)
-        # Guarded lists with #if directives must not be halved.
+        # Balanced #if ... #endif blocks stay intact inside one half; stray directives bail out.
         guarded = '// header\n#if FLAG\ntemplate __global__ void k<0>();\n#endif\ntemplate __global__ void k<1>();\n'
-        self.assertEqual(host_cut.split_kshard_forms(guarded, 2), guarded)
+        sg = host_cut.split_kshard_forms(guarded, 2)
+        self.assertIn('#elif LF_KSHARD_HALF == 1', sg)
+        self.assertIn('#elif LF_KSHARD_HALF == 2', sg)
+        self.assertEqual(sg.count('void k<0>();'), 2)
+        self.assertEqual(sg.count('void k<1>();'), 2)
+        self.assertEqual(sg.count('#if FLAG'), 2)
+        unbalanced = '// header\n#if FLAG\ntemplate __global__ void k<0>();\ntemplate __global__ void k<1>();\n'
+        self.assertEqual(host_cut.split_kshard_forms(unbalanced, 2), unbalanced)
 
     def test_cut_after_conditional_open_paren(self):
         src = (

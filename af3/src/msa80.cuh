@@ -83,7 +83,7 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
 #endif
           const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
           int i0, int bi, int n, float up)
-#if LF_OWN(2)
+#if LF_OWN_AF3(2, 11)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int GROUPS = (C + 127) / 128;

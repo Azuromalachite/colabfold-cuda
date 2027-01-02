@@ -45,7 +45,7 @@ static_assert(sizeof(MegaSmem) + 1024 <= 232448, "pairmega MegaSmem fits");
 __global__ void packW0K(const float* __restrict__ W0, const float* __restrict__ sc0, const float* __restrict__ of0,
                         float* __restrict__ W0_main, float* __restrict__ W_rel,
                         float* __restrict__ V_scale, float* __restrict__ V_off)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int tid = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid < 4 * 128 * 32) {
@@ -73,7 +73,7 @@ __global__ void packW0K(const float* __restrict__ W0, const float* __restrict__ 
 
 __global__ void packTransK(const float* __restrict__ W1raw, const float* __restrict__ W2raw,
                            float* __restrict__ W1p, float* __restrict__ W2p)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int tid = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid < 4 * 4 * 128 * 32) {
@@ -95,7 +95,7 @@ __global__ void packTpBiasK(const float* __restrict__ WtpRaw, float* __restrict_
                             const half* __restrict__ wb2, const half* __restrict__ wb3,
                             const half* __restrict__ wb4, const half* __restrict__ wb5,
                             half* __restrict__ WbiasP)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int tid = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid < 4 * 16 * 32) {
@@ -187,7 +187,7 @@ static __device__ __forceinline__ uint16_t f16x2ToE4m3x2(uint32_t h2) {
 
 template <bool BIAS_E8 = false>
 __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constant__ Params p)
-#if LF_OWN(1)
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ uint8_t smem_raw[];

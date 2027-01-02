@@ -1244,7 +1244,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     , unsigned* __restrict__ pvOvf = nullptr
 #endif
     )
-#if LF_OWN(5)
+#if LF_OWN_AF3(5, 11)
 {   // m8tile: Wt is [col][k]
 #if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
   constexpr bool IS_OSC = OSC;

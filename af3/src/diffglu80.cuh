@@ -111,7 +111,7 @@ DGLU80_DEV void mmaH(float (&c)[4], const uint32_t (&)[4], uint32_t, uint32_t) {
 //   0..31: W1a(nt*64+0..31), 32..63: W1b(nt*64+0..31), 64..95: W1a(nt*64+32..63), 96..127: W1b(nt*64+32..63).
 __global__ void __launch_bounds__(256)
 packW80K(const half* __restrict__ W, int C, int I, half* __restrict__ out)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t N = (size_t)(2 * I);
@@ -275,7 +275,7 @@ template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwiglu80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __restrict__ out,
             int rows, int C, int I)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   constexpr int LDO = 40;  // 4 warps * 16 rows * 40 * 2 B = 5,120 B << SMEM
   static_assert(4 * 16 * LDO * 2 <= ST * (BM + BN) * BK * 2, "upSwiglu80K epilogue fits in SMEM");
@@ -338,7 +338,7 @@ upSwiglu80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __res
 // 1 CTA per (nt, kt) chunk, 256 threads, 0 integer divisions, 100% coalesced writes.
 __global__ void __launch_bounds__(256)
 packW3_80K(const half* __restrict__ W, int C, int I, half* __restrict__ out)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int kc = C >> 5;
@@ -515,7 +515,7 @@ template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwiglu3_80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __restrict__ out,
               int rows, int C, int I)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   constexpr int LDO = 16;  // 4 warps * 16 rows * 16 halves * 2 B = 2,048 B; 0-conflict LDS.128
   static_assert(4 * 16 * LDO * 2 <= ST * (BM + BN3) * BK * 2, "upSwiglu3_80K epilogue fits in SMEM");

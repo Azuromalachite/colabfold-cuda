@@ -329,19 +329,49 @@ def is_nontemplate_global(head):
 
 
 def split_kshard_forms(t, part_num):
-    """Partition explicit template kernel forms between LF_KSHARD_HALF 1 and 2; keep exact text when unhalved or guarded."""
-    if re.search(r'^[ \t]*#', t, re.M):
-        return t
+    """Partition explicit template kernel forms between LF_KSHARD_HALF 1 and 2; keep balanced #if blocks intact."""
     header, h1, h2 = [], [], []
-    idx = 0
-    for line in t.splitlines():
-        if line.lstrip().startswith('template __global__'):
+    lines = t.splitlines()
+    i, n, idx = 0, len(lines), 0
+    while i < n:
+        line = lines[i]
+        s = line.lstrip()
+        if s.startswith('#'):
+            # Keep a balanced #if/#ifdef/#ifndef ... #endif block atomic inside one half; bail on other directives.
+            m = re.match(r'^#[ \t]*(if|ifdef|ifndef)\b', s)
+            if not m:
+                return t
+            block = [line]
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                bl = lines[i]
+                bs = bl.lstrip()
+                if bs.startswith('#'):
+                    dm = re.match(r'^#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b', bs)
+                    if not dm:
+                        return t
+                    kw = dm.group(1)
+                    if kw in ('if', 'ifdef', 'ifndef'):
+                        depth += 1
+                    elif kw == 'endif':
+                        depth -= 1
+                block.append(bl)
+                i += 1
+            if depth != 0:
+                return t
+            take_h1 = (idx % 3 == 0) if part_num == 6 else (idx % 2 == 0)
+            (h1 if take_h1 else h2).extend(block)
+            idx += 1
+            continue
+        if s.startswith('template __global__'):
             # Part 6 half 1 also compiles ~300 non-template kernels; weight its template slice lighter.
             take_h1 = (idx % 3 == 0) if part_num == 6 else (idx % 2 == 0)
             (h1 if take_h1 else h2).append(line)
             idx += 1
         else:
             header.append(line)
+        i += 1
     if not h1 or not h2:
         return t
     orig = t.rstrip('\n')

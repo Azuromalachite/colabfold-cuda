@@ -157,7 +157,7 @@ __device__ __forceinline__ bool polar(const double* h, double* r) {
 template <typename TX, typename TT>
 __global__ void __launch_bounds__(256)
 rigidAlignPolarK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float* __restrict__ w, int n)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   __shared__ float sRed[8][16];
   __shared__ double sTot[16];

@@ -57,7 +57,7 @@ template <bool SWIGLU>
 __global__ void __launch_bounds__(256)
 packWeightI4K(const half* __restrict__ W, uint8_t* __restrict__ w4, float* __restrict__ wSc,
               int K, int N, int I, float clipW)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
@@ -160,7 +160,7 @@ static __device__ __noinline__ void quantRowI4F32Cold(const uint4* __restrict__ 
 template <int K>
 __global__ void __launch_bounds__(128)
 quantRowI4K(const half* __restrict__ x, uint8_t* __restrict__ out4, float* __restrict__ outSc, int rows, float clipX)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   static_assert(K % 256 == 0, "K multiple of 256");
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI4K(const uint8_t* __restrict__ x, const float* __restrict__ xSc,
         const uint8_t* __restrict__ wt, const float* __restrict__ wSc,
         half* __restrict__ out, int rows, int K, int N, int ldy, float alpha, unsigned* ovf)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int ROW_B = 64; // 64 bytes = 128 signed INT4 nibbles

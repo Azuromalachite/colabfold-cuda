@@ -362,7 +362,7 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
              const float* __restrict__ tg, const float* __restrict__ postMask,
              half* __restrict__ act16Out,
              int A, int q1, int I, int roundOut)
-#if LF_OWN(2)
+#if LF_OWN_AF3(2, 11)
 {
   if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onThisCard())
   static_assert(!(SACT && NO_RES), "SACT only for !NO_RES");

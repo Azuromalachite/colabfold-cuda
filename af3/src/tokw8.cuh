@@ -262,7 +262,7 @@ static_assert(Lay7WgVT::BYTES <= 232448, "Lay7WgVT smem");
 #endif
 template <bool E8, int LAST_W, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const __grid_constant__ VtParams p)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if LF_FL90
   using L = Lay7WgVT;
@@ -744,7 +744,7 @@ static_assert(Lay5s3qVT<true>::BYTES <= 232448, "Lay5s3qVT<true> smem");
 #endif
 template <bool E8, int LAST_W, bool W4 = false, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p)
-#if LF_OWN(1)
+#if LF_OWN_DIFF_TC
 {
 #if LF_FL90
   using L = Lay5s3qVT<QK8>;
@@ -1580,7 +1580,7 @@ static_assert(Lay6Wg2qVT::BYTES <= 232448, "Lay6Wg2qVT #469v2 smem");
 #endif
 template <int LAST_W, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(const __grid_constant__ VtParams p)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if LF_FL90
   using L = Lay6Wg2qVT;

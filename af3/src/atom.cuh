@@ -38,7 +38,7 @@ inline LF_TLS bool ATOM_HALF = false;        // the atom blocks' GEMMs in f16
 // offset by k * srcRows
 __global__ void convertK(const int* idx, const float* mask, const float* src, float* out, int count, int C,
                          size_t srcRows, int ns)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)ns * count * C) return;
@@ -55,7 +55,7 @@ inline void convert(const Gather& g, const float* src, float* out, int C, size_t
 // one channel, the index clamped to the source (a gather whose indices are written for another array: stock AF3's keys'
 // reference space, keysUidFromQueriesLayout off - a masked entry may point past the end)
 __global__ void convertClampK(const int* idx, const float* mask, const float* src, size_t srcLen, float* out, int count)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count) return;
@@ -66,7 +66,7 @@ __global__ void convertClampK(const int* idx, const float* mask, const float* sr
 ;
 #endif
 __global__ void intToFloatK(const int* __restrict__ in, float* __restrict__ out, size_t n)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = (float)in[i];
@@ -79,7 +79,7 @@ template <int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST == 768 ? 4 : 6)
 layerNormSlowK(const float* in, float* out, size_t rows, int C,
                const float* __restrict__ scale, const float* __restrict__ offset)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   int lane = threadIdx.x & 31;
   if constexpr (C_CONST == 16) {
@@ -152,7 +152,7 @@ __global__ void perAtomK(const float* pos, const float* mask, const int* element
                          const int* nameChars, const float* Wpos, const float* Wmask, const float* Welem,
                          const float* Wcharge, const float* Wname, const float* bias, float* act,
                          int rows, int C, bool rawCharge)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)rows * C) return;
@@ -197,7 +197,7 @@ LF_ONCE_H float* perAtomConditioning(const std::string& ref, int rows)
 // ---------------------------------------------------------------- the encoder's pieces
 // x[r] *= m[r % period]
 __global__ void scaleByRowK(float* __restrict__ x, const float* __restrict__ m, size_t rows, int C, size_t period)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)x) & 15) == 0) {
@@ -219,7 +219,7 @@ __global__ void scaleByRowK(float* __restrict__ x, const float* __restrict__ m, 
 ;
 #endif
 __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t n)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x | (uintptr_t)y) & 15) == 0) {
@@ -238,7 +238,7 @@ __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t
 #endif
 template <bool SIGM = false>
 __global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
@@ -285,7 +285,7 @@ __global__ void packAtomCondFqK(const float* __restrict__ qs, const float* __res
                                 const float* __restrict__ kh, const float* __restrict__ fs, const float* __restrict__ fh,
                                 const float* __restrict__ zg, const float* __restrict__ tg, uint4* __restrict__ q, uint4* __restrict__ k,
                                 uint4* __restrict__ f, half* __restrict__ zg16, half* __restrict__ tg16, size_t n4)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n4) return;
@@ -314,7 +314,7 @@ __global__ void packAtomCond16K(const float* __restrict__ qs, const float* __res
                                 half* __restrict__ ks16, __nv_bfloat16* __restrict__ kh16,
                                 half* __restrict__ fs16, __nv_bfloat16* __restrict__ fh16,
                                 half* __restrict__ zg16, half* __restrict__ tg16, size_t n4)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n4) return;
@@ -346,7 +346,7 @@ inline int atomC16Mode(size_t qRows) {
 }
 // scale = LN_s(cond) W + b and shift = LN_s(cond) W' for one adaptive LayerNorm
 __global__ void addConstK(float* x, float v, size_t n)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] += v;
 }
@@ -444,7 +444,7 @@ __global__ void __launch_bounds__(128, 12)
 adaLnK(const float* __restrict__ x, const float* __restrict__ scale, const float* __restrict__ shift,
        TO* __restrict__ out, size_t rows, int C, size_t period,
        float* __restrict__ act = nullptr, const TY* __restrict__ y = nullptr, const float* __restrict__ gate = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -501,7 +501,7 @@ adaLnChained128K(float* __restrict__ x, const float* __restrict__ s1, const floa
                  TO* __restrict__ o1, TO* __restrict__ o2, size_t rows, size_t period,
                  const TY* __restrict__ prevY = nullptr, const float* __restrict__ prevGate = nullptr,
                  const float* __restrict__ rowMask = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -548,7 +548,7 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
         const float* __restrict__ rowMask = nullptr,
         const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ o3 = nullptr,
         const TY* __restrict__ prevAtt = nullptr, const float* __restrict__ prevAttGate = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t row = W == 4 ? (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32 : (size_t)(threadIdx.x / 32) * period + blockIdx.x;
   int lane = threadIdx.x & 31;
@@ -668,7 +668,7 @@ __global__ void __launch_bounds__(W * 32, W == 4 ? 12 : 9)
 gatedAddAdaLnRowsK(float* __restrict__ act, const TY* __restrict__ y, const float* __restrict__ gate,
                    const float* __restrict__ scale, const float* __restrict__ shift,
                    TO* __restrict__ out, size_t rows, int C, size_t period)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t row = W == 4 ? (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32 : (size_t)(threadIdx.x / 32) * period + blockIdx.x;
   int lane = threadIdx.x & 31;
@@ -707,7 +707,7 @@ template <class TY = float>
 __global__ void addSigmoidGatedK(float* x, const TY* y, const float* gate, size_t n, size_t period,
                                  const float* rowMask = nullptr, int C = 128,
                                  const TY* y2 = nullptr, const float* gate2 = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   if ((n & 3) == 0 && (period & 3) == 0) {
     size_t i4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x, n4 = n >> 2, p4 = period >> 2;
@@ -764,7 +764,7 @@ __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kv
                                     const float* q2kMask, size_t q1, const float* qMask, const float* kMask,
                                     const float* pairLogits, T* out, int queries, int keys, int heads, int D,
                                     bool keyMasked, int subsets, float outScale = 1.f, int ropeBase = -1)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   // ropeBase >= 0: helixfold3's diffusion atom attention rotates q by the query's slot in its block and k by the key's
   // in its window clipped at the chain's start (colabfold-jax SEQ_INDEX_ROPE), ropeBase the first subset's index
@@ -842,7 +842,7 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
     const float* __restrict__ qMask, const float* __restrict__ kMask,
     const float* __restrict__ pairLogits, half* __restrict__ out, int queries, int heads, bool keyMasked, float scale, int subsets,
     float outScale = 1.f)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   static_assert(D == 32, "swizzled D=32");
   constexpr int LD = 32;
@@ -1032,7 +1032,7 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
     const float* __restrict__ qMask, const float* __restrict__ kMask,
     const float* __restrict__ pairLogits, half* __restrict__ out, int queries, int heads, bool keyMasked, float scale, int subsets,
     float outScale = 1.f)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, QK = 32;
@@ -1566,7 +1566,7 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
     float outScale = 1.f)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, QK = 32;
@@ -1762,7 +1762,7 @@ template <class T>
 __global__ void __launch_bounds__(256, 8) atomKqNormK(T* __restrict__ qg, T* __restrict__ kv, const float* __restrict__ qBias,
     const float* __restrict__ qs, const float* __restrict__ qo, const float* __restrict__ ks,
     const float* __restrict__ ko, size_t rows, int Wd)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31, side = blockIdx.y;
@@ -1799,7 +1799,7 @@ __global__ void __launch_bounds__(256, 8) atomKqNormK(T* __restrict__ qg, T* __r
 ;
 #endif
 __global__ void fillOnesK(float* x, size_t n)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 { size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] = 1.f; }
 #else
 ;
@@ -2466,7 +2466,7 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
                           TokenPairRows trunkPair, const int* __restrict__ tqIdx, const float* __restrict__ tqMask,
                           const int* __restrict__ tkIdx, const float* __restrict__ tkMask,
                           float* __restrict__ pair, int subsets, int queries, int keys, int Cp, int tokens, bool maskPadded)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   // (PER_AXIS: helixfold3's inverse distances, 1/(1 + d^2) per axis through a (3, Cp) projection - PER_AXIS_INV_SQ_DIST.
   //  A kernel of its own: the two sharing one regrouped every model's sum, which moved its last digit)
@@ -2534,7 +2534,7 @@ __global__ void chaiAtomPairK(const float* row, const float* col, const float* q
                               const float* qUid, const float* kUid, const float* Wf, const float* bf, const float* trunkPair,
                               const int* tqIdx, const float* tqMask, const int* tkIdx, const float* tkMask,
                               float* pair, int subsets, int queries, int keys, int Cp, int tokens)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((Cp & 3) == 0) {
@@ -2592,7 +2592,7 @@ __global__ void chaiAtomPairK(const float* row, const float* col, const float* q
 // blinds every atom of a ligand or an atomised residue to the rest of its molecule: glycerol's bonds 0.29 A rms.
 __global__ void sameRefSpaceMaskK(float* pl, const float* qUid, const float* tqMask, const float* kUid, const float* tkMask,
                                   int subsets, int heads, int queries, int keys)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)subsets * heads * queries * keys) return;
@@ -2607,7 +2607,7 @@ __global__ void sameRefSpaceMaskK(float* pl, const float* qUid, const float* tqM
 // flat [(s,q,k)][blocks*heads] -> per block [s][h][q][k]
 __global__ void atomLogitsLayoutK(const float* __restrict__ flat, float* __restrict__ out, int block, int nblocks, int subsets,
                                   int heads, int queries, int keys)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * queries * keys;
@@ -2652,7 +2652,7 @@ encoderStart2DK(const float* __restrict__ qStart, const float* __restrict__ pos,
                 const half* __restrict__ s1_16 = nullptr, const __nv_bfloat16* __restrict__ h1_16 = nullptr,
                 const half* __restrict__ s2_16 = nullptr, const __nv_bfloat16* __restrict__ h2_16 = nullptr,
                 __nv_bfloat16* __restrict__ actBf16 = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   const size_t k = (size_t)blockIdx.x;
   const size_t gq = (size_t)blockIdx.y * 8 + (size_t)(threadIdx.x >> 5);
@@ -2736,7 +2736,7 @@ __global__ void encoderStartK(const float* __restrict__ qStart, const float* __r
               const float* __restrict__ s2 = nullptr, const float* __restrict__ h2 = nullptr,
               TO* __restrict__ xq = nullptr, TO* __restrict__ xk = nullptr, bool chained = false,
               const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
@@ -2830,7 +2830,7 @@ __global__ void encoderStartK(const float* __restrict__ qStart, const float* __r
 // (opus-55-opt-h100) the aggregation's projection in f16: the atoms' activations halved, the GEMM on f16 tensor cores (it was
 // TF32 at 41 us a step), the projected tensor half the bytes, gathered with its ReLU and mean here. AF3_AGGR16=0: f32
 __global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n4)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
@@ -2847,7 +2847,7 @@ __global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, si
 __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int* __restrict__ idx,
                   const float* __restrict__ gmask, const float* __restrict__ atomMask,
                   float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   __shared__ int sIdx[32];
   __shared__ int sN;
@@ -2901,7 +2901,7 @@ __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int
 __global__ void aggregateGatherHK(const half* __restrict__ projected, const int* __restrict__ idx,
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   const unsigned token = blockIdx.x, c4 = threadIdx.x, cp4 = (unsigned)(Cp >> 2);
   const unsigned k = token / (unsigned)tokens, tok = token - k * (unsigned)tokens;
@@ -2930,7 +2930,7 @@ __global__ void aggregateGatherK(const float* __restrict__ projected, const int*
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
                  float* __restrict__ out, size_t rows, int tokens, int dense, int Cp, size_t q1,
                  const float* __restrict__ snProj = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   if ((Cp & 3) == 0) {
     size_t cp4 = (size_t)(Cp >> 2);
@@ -2991,7 +2991,7 @@ __global__ void aggregateGatherK(const float* __restrict__ projected, const int*
 #endif
 __global__ void aggregateK(const float* tokenAtoms, const float* atomMask, float* out, size_t rows, int tokens,
                            int dense, int Cp)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * Cp) return;
@@ -3048,7 +3048,7 @@ LF_ONCE_H std::vector<float*> atomPairLogits(const std::string& P, const float* 
 __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float* __restrict__ qMask,
                                        const float* __restrict__ kMask, float4* __restrict__ out,
                                        int subsets, int heads, bool keyMasked)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * 32 * 32;
@@ -3077,7 +3077,7 @@ __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const fl
                                           const float* __restrict__ kMask, uint2* __restrict__ out,
                                           int subsets, int heads, bool keyMasked,
                                           const int* __restrict__ q2kIdx = nullptr, const float* __restrict__ q2kMask = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * 32 * 32;
@@ -3115,7 +3115,7 @@ __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const fl
 #endif
 __global__ void computeAtomConsecK(const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask,
                                    int* __restrict__ consecOut, int subsets)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   const int ss = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31);
@@ -3358,7 +3358,7 @@ inline __device__ double improperDihedralB(const double* b0, const double* b1, c
 __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ positions, const int* __restrict__ centers,
     const float* __restrict__ angles, const int* __restrict__ offsets, const int* __restrict__ entries,
     const int* __restrict__ active, size_t activeCount, float* __restrict__ grads, size_t atoms, int ns)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t group = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 2;
   int a = threadIdx.x & 3;
@@ -3668,7 +3668,7 @@ inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix
 // af3-any-model's model.hf3_dn_columns). `isDna` is null for the 447.
 __global__ void targetFeatK(const int* aatype, const float* profile, const float* delMean, const float* atom,
                             const int* isDna, float* out, int tokens)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   const int width = 31 * 2 + 1 + 384 + (isDna ? 2 : 0);
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -3695,7 +3695,7 @@ __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profil
                                const float* wRes, const float* wProf, const float* wMol, const float* wMethod,
                                const float* wMod, const float* dnRes, const float* dnProf, int method, int tokens, int C,
                                const float* cyclicPeriod = nullptr, const float* wCyclic = nullptr)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * C) return;
@@ -3724,7 +3724,7 @@ inline const int* flagDev(const std::string& k) { return M.has(k) ? Idev(k) : nu
 // + chai's DX restype (blob revision 3, absent before it) on a DNA token reading the unknown nucleotide (30)
 __global__ void chaiTokenFeatK(const int* aatype, const float* profile, const float* delMean, const float* Wt,
                                const float* bt, const float* Wp, const float* dx, const int* isDna, float* out, int tokens, int C)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * C) return;
@@ -3740,7 +3740,7 @@ __global__ void chaiTokenFeatK(const int* aatype, const float* profile, const fl
 ;
 #endif
 __global__ void concatColsK(const float* a, const float* b, float* out, size_t rows, int Ca, int Cb)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (Ca + Cb)) return;
@@ -3755,7 +3755,7 @@ inline LF_TLS float* TARGET_FEAT_STRUCTURE = nullptr;     // chai-1's second pro
 inline LF_TLS size_t TARGET_FEAT_STRUCTURE_HAVE = 0;      // retained capacity in floats (atom.cuh:buildTargetFeat)
 #endif
 __global__ void gatherEsmRowsK(const float* rows, const int* tokenRow, float* out, int tokens, int E)
-#if LF_OWN(0)
+#if LF_OWN_AF3(0, 12)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * E) return;

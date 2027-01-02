@@ -115,7 +115,7 @@ picardDraftK(const float* __restrict__ xCur,
              size_t atoms,
              float* __restrict__ xDraft,     // [K, atoms*3]
              float* __restrict__ noisyDraft) // [K, atoms*3]
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int startStep = *dStartStep;
   __shared__ float s[4][32];
@@ -274,7 +274,7 @@ picardEvalErrK(const float* __restrict__ noisyDraft,
                float* __restrict__ xEval,
                float* __restrict__ maxErr,  // [K] (slot 0 = 0)
                float* __restrict__ sumSqErr) // [K]
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int startStep = *dStartStep;
   const int k = (int)blockIdx.x;
@@ -389,7 +389,7 @@ __global__ void __launch_bounds__(256)
 picardRotateVecK(const float* __restrict__ src, const float* __restrict__ mask,
                  const float* __restrict__ rotAll, int fromStep, int toStep, size_t atoms,
                  float* __restrict__ dst)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   __shared__ float Rcum[9];
   __shared__ float tLast[3];
@@ -467,7 +467,7 @@ picardIntegrateK(float* __restrict__ xCur,
                  int startStep,
                  int acc,
                  size_t atoms)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   __shared__ float s[4][32];
   __shared__ float cx[3];
@@ -535,7 +535,7 @@ picardIntegrateK(float* __restrict__ xCur,
 
 __global__ void copyAddRowwiseK(const float* __restrict__ src, const float* __restrict__ add,
                                 float* __restrict__ dst, size_t n)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = src[i] + add[i];
@@ -550,7 +550,7 @@ __global__ void copySpecSliceK(const int* __restrict__ dStart0,
                                size_t nSn4, int K, int S,
                                float* __restrict__ specLevels,
                                float4* __restrict__ specSnProj)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int s0 = *dStart0;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

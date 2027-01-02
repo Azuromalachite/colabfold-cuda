@@ -18,9 +18,16 @@
 #else
 #define LF_OWN2(n, m) LF_OWN(n)
 #endif
+// LF_OWN_AF3(n, m): part n, but part m in AF3 (LF_AF3_EXTRA_PARTS: kshard11_tu.cu and kshard12_tu.cu).
+#ifdef LF_AF3_EXTRA_PARTS
+#define LF_OWN_AF3(n, m) (LF_KSHARD == (m))
+#else
+#define LF_OWN_AF3(n, m) LF_OWN(n)
+#endif
 #else
 #define LF_OWN(n) 1
 #define LF_OWN2(n, m) 1
+#define LF_OWN_AF3(n, m) 1
 #endif
 // WHICH CARDS' CODE A KERNEL STANDS IN. Every card's program is built from the same kernels, so one for a Hopper card also
 // compiled the kernels that an Ampere card alone is given: a third of the shared parts. A kernel that the host never picks on the
@@ -91,6 +98,12 @@
 #else
 #define LF_OWN_DIFF 1
 #endif
+// Standalone diffusion kernels that never read or write LF_DT_OFF (compiled in AF3's kshard10_tu.cu).
+#ifdef LF_DIFF_TC_OWNER
+#define LF_OWN_DIFF_TC (LF_DIFF_TC_OWNER)
+#else
+#define LF_OWN_DIFF_TC LF_OWN_DIFF
+#endif
 #if defined(LF_KSHARD_HALF) && LF_KSHARD_HALF == 2
 #define LF_KSHARD_HALF1 0
 #else
@@ -119,7 +132,7 @@ inline void lfShardLoadAll() {
 #endif
   lfShardLoad<1>(); lfShardLoad<2>(); lfShardLoad<3>(); lfShardLoad<4>(); lfShardLoad<5>();
 }
-#if LF_KSHARD > 0 && !(defined(LF_DIFF_OWNER) && LF_DIFF_OWNER)
+#if LF_KSHARD > 0 && !(defined(LF_DIFF_OWNER) && LF_DIFF_OWNER) && !(defined(LF_AF3_EXTRA_PARTS) && LF_KSHARD > 6)
 #if defined(LF_KSHARD_HALF) && LF_KSHARD_HALF == 2
 static __global__ void kshardTouchH2K() {}
 template <int N> void lfShardLoadH2();

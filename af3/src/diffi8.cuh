@@ -359,7 +359,7 @@ DI8_DEV void mmaS8(int (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) { __tr
 template <int K>
 __global__ void __launch_bounds__(128)
 quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   static_assert(K % 256 == 0, "K multiple of 256");
@@ -449,7 +449,7 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
 template <int = 0>
 __global__ void __launch_bounds__(128)
 quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows, int K)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -606,7 +606,7 @@ DI8_DEV void packColI8Impl(const half* __restrict__ W, int8_t* __restrict__ dst,
 template <bool SWIGLU>
 __global__ void __launch_bounds__(256)
 packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
@@ -631,7 +631,7 @@ packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __rest
 // per 96-column warp slice so each warp computes silu(a)*b*u purely in registers without writing wide[M, 3*I].
 __global__ void __launch_bounds__(256)
 packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
@@ -653,7 +653,7 @@ packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __re
 __global__ void __launch_bounds__(256)
 packWeightI8SliceK(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc,
                    int K, int ldW, int colOff, int N)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
@@ -685,7 +685,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
         const int8_t* __restrict__ wt, const float* __restrict__ wSc,
         half* __restrict__ out, int rows, int K, int N, int ldy, float alpha, unsigned* ovf)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;
@@ -891,7 +891,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8Swiglu3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
                const int8_t* __restrict__ wt, const float* __restrict__ wSc,
                half* __restrict__ out, int rows, int K, int N, int I, unsigned* ovf)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;

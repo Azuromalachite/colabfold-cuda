@@ -1443,7 +1443,7 @@ for port in "${ports[@]}"; do
           kshard1_tu.cu|kshard4_tu.cu) s=65 ;;
           denoisegemm90_tu.cu|kshard3_tu.cu|kshard6_tu.cu) s=60 ;;
           denoisegemm90_b_tu.cu|kshard2_tu.cu|tok90_hot_tu.cu) s=55 ;;
-          ginw90_many_tu.cu|heads_driver_tu.cu|kshard7_tu.cu|ofold_driver_tu.cu|pair_driver_tu.cu) s=45 ;;
+          ginw90_many_tu.cu|heads_driver_tu.cu|kshard7_tu.cu|kshard10_tu.cu|kshard11_tu.cu|kshard12_tu.cu|ofold_driver_tu.cu|pair_driver_tu.cu) s=45 ;;
           atom90_tu.cu|diffusion_driver_tu.cu|flash90_4x4_16_gated_exact_tu.cu|flash90_4x4_8_hot_tu.cu|flash90_d32_tu.cu|tok90_tu.cu) s=40 ;;
           flash90_4x4_16_l64_tu.cu|flash90_d64_tu.cu|ginw90_tu.cu|gout90_bias_tu.cu|gout90_gin_bias_tu.cu|tinw90_tu.cu|tout90_tu.cu|toutw90_tu.cu) s=35 ;;
           flash90_4x4_16_gated_tu.cu|flash90_4x4_16_l32_b_tu.cu|\
@@ -1472,7 +1472,7 @@ for port in "${ports[@]}"; do
           mx8grid12_mpfa_tu.cu) s=10 ;;
           kshard2_tu.cu) s=60 ;;
           kshard6_tu.cu) s=55 ;;
-          kshard7_tu.cu) s=50 ;;
+          kshard7_tu.cu|kshard10_tu.cu|kshard11_tu.cu|kshard12_tu.cu) s=50 ;;
           heads_driver_tu.cu) s=45 ;;
           kshard5_tu.cu|pair_driver_tu.cu) s=42 ;;
           kshard4_tu.cu|diffusion_driver_tu.cu) s=40 ;;

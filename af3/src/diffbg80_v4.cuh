@@ -159,7 +159,7 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t u) {
 __global__ void prepBiasRowMaxW16K(const half* __restrict__ bias, int biasStride,
                                    half* __restrict__ bRowMax, half* __restrict__ bRowW16,
                                    int nkPad, int n, int heads, int nk)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int kbPair = (int)blockIdx.x;
   const int q      = (int)blockIdx.y;
@@ -195,7 +195,7 @@ __global__ void prepBiasRowMaxW16K(const half* __restrict__ bias, int biasStride
 __global__ void prepBiasTileMax16K(const half* __restrict__ bias, int biasStride,
                                    float* __restrict__ bMaxNat,
                                    int n, int heads, int nq, int nk)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int kb = (int)blockIdx.x;
   const int hq = (int)blockIdx.y;
@@ -231,7 +231,7 @@ __global__ void prepBiasTileMax16K(const half* __restrict__ bias, int biasStride
 // Center per-(h, qb) tile maxima onto a finite common reference BEFORE multiplying by ln(2) and adding Q*K^T!
 // Fixes KITE #8155624673: uniform bias shifts (e.g. 0 -> 4) cancel identically to 0.0f without FP32 ULP erasure of near-ties.
 __global__ void centerBiasTileMax16K(float* __restrict__ bMaxNat, int nq, int nk)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int qb   = (int)blockIdx.x;
   const int h    = (int)blockIdx.y;
@@ -258,7 +258,7 @@ __global__ void centerBiasTileMax16K(float* __restrict__ bMaxNat, int nq, int nk
 
 __global__ void prepBiasColW16K(const half* __restrict__ bias, int biasStride,
                                 float* __restrict__ bColW, int n, int heads, int nk)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int kbPair = (int)blockIdx.x;
   const int h      = (int)blockIdx.y;
@@ -301,7 +301,7 @@ poolQKV16K(const half* __restrict__ qkvg, const float* __restrict__ qBias,
            half* __restrict__ q96, half* __restrict__ k96,
            half* __restrict__ kBar, half* __restrict__ vBar,
            int n, int heads, int nq, int nk, int nkPad)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int h  = (int)blockIdx.x;
   const int rl = (int)blockIdx.z;
@@ -374,7 +374,7 @@ selectTiles16K(const half* __restrict__ q96, const half* __restrict__ k96,
                const float* __restrict__ bMaxNat,
                uint16_t* __restrict__ actCnt, uint8_t* __restrict__ actList, uint64_t* __restrict__ actMask,
                int heads, int nq, int nk, float scale, int minFine)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int h    = (int)blockIdx.y;
   const int rh   = (int)blockIdx.z * heads + h;
@@ -534,7 +534,7 @@ diffAttn48Bg16V4K(const half* __restrict__ qkvg, const half* __restrict__ bias, 
                   const uint64_t* __restrict__ actMask,
                   half* __restrict__ out,
                   int n, int heads, int nq, int nk, float scale, const float* __restrict__ qBias, unsigned* ovf)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
@@ -948,7 +948,7 @@ inline bool ready() {
 // KITE-safe FP32 dense fallback kernel for PV_HACC overflow retries (exact -INFINITY skip + NaN-preserving invSum!)
 __global__ void denseRetryK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                             half* __restrict__ out, int n, float scale, const float* __restrict__ qBias)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF_TC
 {
   const int q = (int)blockIdx.x * 64 + (int)threadIdx.x;
   const int h = (int)blockIdx.y;

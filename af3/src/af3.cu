@@ -8,6 +8,7 @@
 #define LF_DIFF_OWNER 0       // (kshard7_tu.cu owns the LF_OWN_DIFF kernels and LF_DT_OFF)
 #endif
 #define LF_ZERO_PART 6         // (kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
+#define LF_AF3_EXTRA_PARTS 1   // (kshard.h: kshard11_tu.cu and kshard12_tu.cu take AF3's heaviest kernel families)
 #if LF_KSHARD == 0 && !defined(LF_HOST_UNIT)     // (host_once.h: which driver file this is)
 #if defined(LF_AF3_HEADS_SPLIT) && LF_AF3_HEADS_SPLIT
 #define LF_HOST_UNIT 1
