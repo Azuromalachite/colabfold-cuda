@@ -282,13 +282,21 @@ inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int
 #ifndef LF_TRI_PAD16_SM89
 #define LF_TRI_PAD16_SM89 1
 #endif
-// On sm_80, odd-8 planes (e.g. 392, 520) hit slow cuBLASLt BF16 kernels; pad to 16 from n >= 385
-// and extend the 128x128 cuBLASLt window to np <= 400 (keeps n <= 384 unchanged).
+// On sm_80, odd-8 planes (e.g. 392, 440, 520, 600) hit slow cuBLASLt BF16 kernels; pad AF3 planes
+// (allowSm89 = true) to multiples of 16 from n >= 385, leaving n <= 384 and AF2/EF2 unchanged.
 #ifndef LF_TRI_PAD16_SM80
 #define LF_TRI_PAD16_SM80 1
 #endif
 #if LF_TRI_PAD16_SM80 < 0 || LF_TRI_PAD16_SM80 > 1
 #error "LF_TRI_PAD16_SM80 must be 0 or 1"
+#endif
+// Distinct sm_80 switch for the np == 400 128x128 cuBLASLt plan window (maps n=385..400 under
+// LF_TRI_PAD16_SM80 without altering np == 384, e.g. n=377, as an unchanged-size control).
+#ifndef LF_TRI_WIN400_SM80
+#define LF_TRI_WIN400_SM80 1
+#endif
+#if LF_TRI_WIN400_SM80 < 0 || LF_TRI_WIN400_SM80 > 1
+#error "LF_TRI_WIN400_SM80 must be 0 or 1"
 #endif
 inline bool triPlane16(int n, bool allowSm89 = false) {
   if (n >= 640 || (LF_TC_BIG12_TILES && n >= 200 && ccOf() == 120 && gemm16Sms() >= 150)) return true;
@@ -1238,7 +1246,7 @@ LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBat
     CaptureRelaxed scope;
     Live80Plan pl{};
     pl.lt = lt80[dev];
-    const bool win80 = np >= 200 && np <= (LF_TRI_PAD16_SM80 && ccOf() == 80 ? 400 : 352);
+    const bool win80 = (np >= 200 && np <= 352) || (LF_TRI_WIN400_SM80 && ccOf() == 80 && np == 400);
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     cublasOperation_t ta = outgoing ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t tb = outgoing ? CUBLAS_OP_N : CUBLAS_OP_T;
@@ -1508,7 +1516,7 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
     else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
     return;
   }
-  const bool window = np >= 200 && np <= (LF_TRI_PAD16_SM80 && ccOf() == 80 ? 400 : 352);
+  const bool window = (np >= 200 && np <= 352) || (LF_TRI_WIN400_SM80 && ccOf() == 80 && np == 400);
   if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
     struct Plan {
       cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, lp; cublasLtMatmulAlgo_t algo; bool ok;
